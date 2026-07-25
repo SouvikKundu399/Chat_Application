@@ -2,12 +2,13 @@ import bcrypt from "bcrypt";
 import { Resend } from "resend";
 import apiError from "../utils/apiError.utils.js";
 import User from "../models/user.model.js";
+import asyncHandeler from "../utils/asynHandler.utils.js";
 
 
 // Using a Map to store OTPs temporarily
 const otpStore = new Map();
 
-const generateOTP = async (phoneNum) => {
+const generateOTP = asyncHandeler(async (phoneNum) => {
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
     const hashedOTP = await bcrypt.hash(otp, 10);
 
@@ -18,10 +19,10 @@ const generateOTP = async (phoneNum) => {
 
     console.log(`OTP for ${phoneNum}: ${otp}`);
     return otp;
-};
+});
 
 //  Send OTP Email
-const sendOTP = async (req, res) => {
+const sendOTP = asyncHandeler(async (req, res) => {
     const { phoneNum } = req.body;
     if (!phoneNum) {
         throw new apiError(400, "Phone number is required");
@@ -115,10 +116,10 @@ const sendOTP = async (req, res) => {
         console.error("Email sending error:", error.message);
         throw new apiError(500, "Failed to send email");
     }
-};
+});
 
 //  Verify OTP
-const verifyOTP = async (req, res, next) => {
+const verifyOTP = asyncHandeler(async (req, res, next) => {
     const { phoneNum, otp } = req.body;
 
     if (!phoneNum || !otp) {
@@ -147,6 +148,6 @@ const verifyOTP = async (req, res, next) => {
     otpStore.delete(phoneNum);
     console.log(`OTP for ${phoneNum} verified successfully`);
     next();
-};
+});
 
 export { sendOTP, verifyOTP };

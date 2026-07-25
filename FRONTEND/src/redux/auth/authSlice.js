@@ -1,36 +1,68 @@
-import  {createSlice} from '@reduxjs/toolkit';
+import { createSlice } from "@reduxjs/toolkit";
 
 const initialState = {
-    isLoggedIn : false,
-    userData : null,
-    isInChat : false,
-    memberData : null,
-
-}
+    isLoggedIn: false,
+    chatId: null,
+    currentUser: null,
+    peerUser: null,
+    savedAs: null,
+    roomId: null
+};
 
 const authSlice = createSlice({
-    name : "auth",
+    name: "auth",
     initialState,
+
     reducers: {
-        login: (state,action) => {
+        login: (state, action) => {
             state.isLoggedIn = true;
-            state.userData = action.payload;
+            state.currentUser = action.payload;
         },
+
         logout: (state) => {
             state.isLoggedIn = false;
-            state.userData = null;
+            state.chatId = null;
+            state.currentUser = null;
+            state.peerUser = null;
+            state.savedAs = null;
         },
-        currentChat: (state,action) =>{
-            state.isInChat = true,
-            state.memberData = action.payload
-        },
-        leftChat: (state) => {
-            state.isInChat = false,
-            state.memberData = null
-        },
-        
 
-    }
-})
-export const { login, logout, currentChat, leftChat } = authSlice.actions;
-export default authSlice.reducer
+        getChatId: (state, action) => {
+            state.chatId = action.payload;
+        },
+
+        getCurrentUser: (state, action) => {
+            state.currentUser = action.payload;
+        },
+
+        getPeerUser: (state, action) => {
+            state.peerUser = action.payload;
+        },
+
+        getSavedAs: (state, action) => {
+            state.savedAs = action.payload;
+        },
+
+        getRoomId: (state, action) => {
+            state.roomId = action.payload;
+        },
+    },
+});
+
+export const {
+    isLoggedIn,
+    chatId,
+    currentUser,
+    peerUser,
+    savedAs,
+    roomId,
+    login,
+    logout,
+    getChatId,
+    getCurrentUser,
+    getPeerUser,
+    getSavedAs,
+    getRoomId,
+} = authSlice.actions;
+
+export default authSlice.reducer;

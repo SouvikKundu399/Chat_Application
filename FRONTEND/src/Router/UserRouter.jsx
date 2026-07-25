@@ -4,8 +4,8 @@ import Registration from '../pages/Registration.jsx'
 import AllConnection from '../pages/AllConnection.jsx'
 import UpdateProfile from '../pages/UpdateProfile.jsx'
 import Chat from '../pages/Chat.jsx'
-import OtpSend from '../pages/OtpSend.jsx'
 import Home from '../pages/Home.jsx'
+import ByPassPage from '../pages/ByPassPage.jsx'
 import { BrowserRouter as Router, Routes, Route } from 'react-router-dom'
 import AddNewContact from '../pages/AddNewContact.jsx'
 
@@ -14,11 +14,10 @@ function UserRouter() {
         <Router>
             <Routes>
                 <Route path="/" element={<Home />} />
-                <Route path="/login" element={<OtpSend />} />
+                <Route path="/byPass" element={<ByPassPage />} />
                 <Route path="/verify-otp/:phoneNum" element={<Login />} />
                 <Route path="/registration" element={<Registration />} />
                 <Route path="/allcontacts" element={<AllConnection />} />
-                <Route path="/UpdateProfile" element={<UpdateProfile />} />
                 <Route path="/UpdateProfile" element={<UpdateProfile />} />
                 <Route path="/chat/:id" element={<Chat />} />
                 <Route path="/addNewContact" element={<AddNewContact />} />

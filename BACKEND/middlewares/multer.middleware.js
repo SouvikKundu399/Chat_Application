@@ -1,14 +1,45 @@
 import multer from "multer";
 
-const storage = multer.diskStorage({
-    destination : function(req,file,cb){
-        cb(null, "./public/temp")
-    },
-    filename : function (req,file,cb){
-        cb(null,file.originalname)
-    }
-})
+const storage = multer.memoryStorage();
 
-const upload = multer({storage})
+const createUploader = ({ fileSize, allowedTypes }) => {
+    return multer({
+        storage,
+        limits: {
+            fileSize
+        },
+        fileFilter(req, file, cb) {
+            if (allowedTypes.includes(file.mimetype)) {
+                cb(null, true);
+            } else {
+                cb(new Error("Invalid file type"));
+            }
+        }
+    });
+};
 
-export default upload
+export const imageUpload = createUploader({
+    fileSize: 3 * 1024 * 1024,
+    allowedTypes: [
+        "image/jpeg",
+        "image/png",
+        "image/webp"
+    ]
+});
+
+
+export const pdfUpload = createUploader({
+    fileSize: 10 * 1024 * 1024,
+    allowedTypes: [
+        "application/pdf"
+    ]
+});
+
+export const voiceUpload = createUploader({
+    fileSize: 10 * 1024 * 1024,
+    allowedTypes: [
+        "audio/mpeg",
+        "audio/webm",
+        "audio/ogg"
+    ]
+});

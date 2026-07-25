@@ -6,26 +6,20 @@ import {
     logOut,
     updateUserInfo,
     updateAvatarImage,
-    updatePhoneNumber,
     getUser
 } from "../controllers/user.controller.js"
 import { 
     sendOTP, 
     verifyOTP 
 } from "../controllers/otp.controller.js";
-import upload from "../middlewares/multer.middleware.js";
+import {imageUpload} from "../middlewares/multer.middleware.js";
 import authentication from "../middlewares/authentication.middleware.js";
 
 
 const userRoute = Router()
 
 userRoute.route("/registration").post(
-    upload.fields([
-        {
-            name : "avatar",
-            maxCount: 1
-        }
-    ]),
+    imageUpload.single("avatar"),
     registerUser
 )
 
@@ -37,26 +31,24 @@ userRoute.route("/verifyOtp_login").post(
     logIn
 )
 
+userRoute.route("/bypassLogin").post(
+    registerUser
+)
+
 
 userRoute.route("/logout").post(
     authentication,
     logOut
 )
 
-userRoute.route("/update").put(
-    authentication,
-    updateUserInfo
-)
-
 userRoute.route("/update/avatar").put(
     authentication,
-    upload.single("avatar"),
+    imageUpload.single("avatar"),
     updateAvatarImage
 )
-
-userRoute.route("/update/phone").put(
+userRoute.route("/update").put(
     authentication,
-    updatePhoneNumber
+    updateUserInfo,
 )
 
 userRoute.route("/getUser").get(

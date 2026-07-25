@@ -2,15 +2,14 @@ import dotenv from "dotenv"
 dotenv.config({
     path: "./.env"
 })
-// console.log("Environment Variables Loaded");
-// console.log("API:", process.env.RESEND_API_KEY);
-// console.log("FROM:", process.env.EMAIL_FROM);
+
 import connectDB from "./db/index.js"
 import { createServer } from 'node:http';
 import { Server } from 'socket.io';
-import { deleteMsg, editMsg, sendMsg } from "./controllers/message.controller.js";
-import socketAuth from "./middlewares/socketAuth.middleware.js";
 import { app } from "./app.js"
+import socketAuth from "./middlewares/socketAuth.middleware.js";
+import { deleteMsg, editMsg, sendMsg } from "./controllers/message.controller.js";
+import Chat from "./models/chats.model.js";
 
 
 const server = createServer(app);
@@ -55,11 +54,25 @@ io.on("connection", (socket) => {
     // })
     socket.on("send-message", async ({ chatId, message, roomId }) => {
         try {
-            const currentUserId = socket.user?._id
-            console.log("roomId", roomId);
-            const newMessage = await sendMsg(currentUserId,chatId, message);
-            console.log(newMessage)
+            console.log(message)
+            const currentUserId = socket.user?._id;
+
+            const newMessage = await sendMsg(currentUserId, chatId, message);
+
+            await Chat.findByIdAndUpdate(
+                chatId,
+                {
+                    lastMessage: {
+                        text: newMessage.message,
+                        sender: currentUserId,
+                        sentAt: newMessage.createdAt,
+                    },
+                },
+                { new: true }
+            );
+            console.log("newMessage"+newMessage)
             io.to(roomId).emit("new-message", newMessage);
+
         } catch (err) {
             console.error("Send message error:", err);
             socket.emit("error", "Failed to send message");

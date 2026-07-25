@@ -4,15 +4,7 @@ const userSchema = new Schema({
     fullName: {
         type: String,
         trim: true,
-    },
-    userName: {
-        type: String,
-        trim: true,
-        lowercase: true,
-        
-    },
-    description: {
-        type: String
+        required: true
     },
     avatar: {
         type: String
@@ -28,7 +20,7 @@ const userSchema = new Schema({
         type: String,
         lowercase: true,
         trim: true,
-        
+        required: true
     }
 
 }, {

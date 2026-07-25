@@ -4,6 +4,8 @@ import apiResponse from "../utils/apiResponse.utils.js";
 import User from "../models/user.model.js"
 import sendOtp from "../utils/otpVerificaton.utils.js";
 import uploadOnCloudinary from "../utils/cloudinary.utils.js";
+import jwt from "jsonwebtoken";
+
 
 // phoneNumberVerificationViaOTP
 
@@ -24,42 +26,53 @@ const registerUser = asyncHandeler(async (req, res) => {
     // verify opt
     // login user
 
-    const { fullName, userName, description, phoneNum, mail } = req.body
+    const { fullName, phoneNum, mail } = req.body
 
     if (!phoneNum) {
         throw new apiError(401, "Phone Number is required")
     }
-
+    if (!fullName) {
+        throw new apiError(401, "Name is required")
+    }
+    if (!mail) {
+        throw new apiError(401, "Email is required")
+    }
 
     const existedUser = await User.findOne({ phoneNum })
     if (existedUser) {
         throw new apiError(400, "User with this phone number has already existed")
     }
-    // const otp = generateOTP()
-    // sendOtp(phoneNum,otp)  
-    // if (!phoneNumberVerificationViaOTP(otp)) {
-    //     throw new apiError(400, "Your OTP is not matching")
-    // }
 
-    const avatarPath = req.files?.avatar?.[0]?.path
-    // console.log(`avatarPath: `, avatarPath);
-    // const avatar = await uploadOnCloudinary(avatarPath)
-    // console.log("avatar: ", avatar);
+    const avatarFile = req.file;
+
+    console.log("avatarFile:", avatarFile);
+
+    const avatar = avatarFile
+        ? await uploadOnCloudinary(avatarFile.buffer)
+        : null;
+
+    console.log("avatar:", avatar);
+
     const newUser = await User.create({
         fullName,
-        userName,
-        description,
-        avatar: avatarPath?.url,
+        avatar: avatar?.secure_url,
         phoneNum,
         mail
-    })
+    });
 
     if (!newUser) {
         throw new apiError(500, "User is unsuccessful to register")
     }
 
-
-    const currentUserId = `${newUser._id}`
+    const token = jwt.sign(
+        {
+            id: `${newUser._id}`
+        },
+        process.env.JWT_SECRET,
+        {
+            expiresIn: "1d"
+        }
+    );
     const options = {
         httpOnly: true,
         sameSite: "none",
@@ -67,7 +80,7 @@ const registerUser = asyncHandeler(async (req, res) => {
     }
     return res
         .status(200)
-        .cookie("currentUserId", currentUserId, options)
+        .cookie("currentUserId", token, options)
         .json(
             new apiResponse(
                 200,
@@ -86,8 +99,8 @@ const logIn = asyncHandeler(async (req, res) => {
     if (!phoneNum) {
         throw new apiError(400, "phoneNumber is required")
     }
-    const isExistPhoneNum = await User.findOne({ phoneNum })
-    if (!isExistPhoneNum) {
+    const isExistUser = await User.findOne({ phoneNum })
+    if (!isExistUser) {
         throw new apiError(400, "Plz register your phone number")
     }
     // const otp = generateOTP()
@@ -95,8 +108,15 @@ const logIn = asyncHandeler(async (req, res) => {
     // if (!phoneNumberVerificationViaOTP(otp)){
     //     throw new apiError(400, "Your OTP is not matching")
     // }
-    const user = isExistPhoneNum
-    const currentUserId = `${user._id}`
+    const token = jwt.sign(
+        {
+            id: `${isExistUser._id}`
+        },
+        process.env.JWT_SECRET,
+        {
+            expiresIn: "7d"
+        }
+    );
     const options = {
         httpOnly: true,
         sameSite: "none",
@@ -104,12 +124,12 @@ const logIn = asyncHandeler(async (req, res) => {
     }
     return res
         .status(200)
-        .cookie("currentUserId", currentUserId, options)
+        .cookie("currentUserId", token, options)
         .json(
             new apiResponse(
                 200,
                 {
-                    user
+                    user: isExistUser
                 },
                 "User LoggedIn Successfully"
             )
@@ -137,27 +157,26 @@ const logOut = asyncHandeler(async (req, res) => {
 })
 
 const updateUserInfo = asyncHandeler(async (req, res) => {
-    const { fullName, userName, description, mail } = req.body
+    const { fullName, mail, phoneNum } = req.body
 
-    const information = [fullName, userName, description, mail]
-
-    const isEmptyInfo = information.every((info) => info === "")
+    const information = [fullName, phoneNum, mail]
+    const isEmptyInfo = information.every((info) => !info)
 
     if (isEmptyInfo) {
         throw new apiError(400, "Plz provide your information to update")
     }
-    console.log("req.user._id: ", req.user._id);
+
+    const updateFields = {}
+    if (fullName) updateFields.fullName = fullName
+    if (phoneNum) updateFields.phoneNum = phoneNum
+    if (mail) updateFields.mail = mail
+
     const updatedUser = await User.findByIdAndUpdate(
         req.user._id,
-        {
-            fullName,
-            userName,
-            description,
-            mail
-        },
+        updateFields,
         { new: true }
     )
-    console.log("updatedUser: ", updatedUser);
+
     if (!updatedUser) {
         throw new apiError(500, "User Information is unsuccessful to update")
     }
@@ -167,95 +186,55 @@ const updateUserInfo = asyncHandeler(async (req, res) => {
         .json(
             new apiResponse(
                 200,
-                {
-                    user: updatedUser
-                },
+                { user: updatedUser },
                 "User Information Updated Successfully"
             )
         )
-
 })
 
 const updateAvatarImage = asyncHandeler(async (req, res) => {
-    console.log("avatarPath: ", req.file);
-    const avatarPath = req.file?.path;
-    if (!avatarPath) {
-        throw new apiError(400, "Avatar image is required")
+    console.log("File:", req.file);
+
+    if (!req.file) {
+        throw new apiError(400, "Avatar image is required");
     }
-    const newAvatar = await uploadOnCloudinary(avatarPath)
-    console.log("newAvatar: ", newAvatar);
+
+    const newAvatar = await uploadOnCloudinary(req.file.buffer);
+
+    console.log("newAvatar:", newAvatar);
+
     if (!newAvatar) {
-        throw new apiError(500, "Avatar is unsuccessful to upload on cloudinary")
+        throw new apiError(500, "Avatar upload to Cloudinary failed");
     }
-    console.log("avatar url: ", newAvatar);
-    const updatedUser = await User.findByIdAndUpdate(
-        req.user._id,
-        {
-            avatar: newAvatar.url
-        },
-        { new: true }
-    )
-
-    if (!updatedUser) {
-        throw new apiError(500, "User Avatar is unsuccessful to update")
-    }
-
-    return res
-        .status(200)
-        .json(
-            new apiResponse(
-                200,
-                {
-                    user: updatedUser
-                },
-                "User Avatar Updated Successfully"
-            )
-        )
-})
-
-const updatePhoneNumber = asyncHandeler(async (req, res) => {
-    const { newPhoneNum } = req.body
-    const oldPhoneNum = req.user.phoneNum
-    if (!oldPhoneNum || !newPhoneNum) {
-        throw new apiError(400, "new phone number is required")
-    }
-    const isExistPhoneNum = await User.findOne({ phoneNum: oldPhoneNum })
-    if (!isExistPhoneNum) {
-        throw new apiError(400, "Plz register your phone number")
-    }
-    // const otp = generateOTP()
-    // sendOtp(phoneNum, otp)
-    // if (!phoneNumberVerificationViaOTP(otp)) {
-    //     throw new apiError(400, "Your OTP is not matching")
-    // }
 
     const updatedUser = await User.findByIdAndUpdate(
         req.user._id,
         {
-            phoneNum: newPhoneNum
+            avatar: newAvatar.secure_url
         },
-        { new: true }
-    )
+        {
+            new: true
+        }
+    );
 
     if (!updatedUser) {
-        throw new apiError(500, "Phone Number is unsuccessful to update")
+        throw new apiError(500, "User avatar update failed");
     }
 
-    return res
-        .status(200)
-        .json(
-            new apiResponse(
-                200,
-                {
-                    user: updatedUser
-                },
-                "Phone Number Updated Successfully"
-            )
+    return res.status(200).json(
+        new apiResponse(
+            200,
+            {
+                user: updatedUser
+            },
+            "User Avatar Updated Successfully"
         )
+    );
+});
 
-})
 
 const getUser = asyncHandeler(async (req, res) => {
+    console.log("getUser called, req.user:", req.user);
     return res
         .status(200)
         .json(
@@ -276,7 +255,6 @@ export {
     logOut,
     updateUserInfo,
     updateAvatarImage,
-    updatePhoneNumber,
     getUser
 }
 

@@ -13,13 +13,13 @@ function Logout() {
         e.preventDefault()
         try {
             await axios.post(
-                "http://localhost:8000/api/lt/user/logout",
+                `${import.meta.env.VITE_BACKEND_URL}/user/logout`,
                 {},
                 { withCredentials: true }
             )
             socket.disconnect();
             dispatch(logout())
-            navigate("/login")
+            navigate("/")
         } catch {
             alert("Logout Unsuccessful")
         }
@@ -28,18 +28,18 @@ function Logout() {
     return (
         <div
             onClick={handleLogout}
-            className="flex items-center gap-3 p-3 mt-2 rounded-xl cursor-pointer text-red-600 hover:bg-red-50 transition"
+            className="
+                flex items-center justify-center gap-2 py-3
+                rounded-full
+                bg-white/5 border border-white/10
+                cursor-pointer
+                text-red-400
+                hover:bg-red-500/10 hover:border-red-500/20 hover:text-red-300
+                transition
+            "
         >
-            {/* Icon Circle */}
-            <div className="w-10 h-10 rounded-full bg-red-100 flex items-center justify-center font-bold">
-                ⎋
-            </div>
-
-            {/* Text */}
-            <div className="flex flex-col">
-                <span className="text-sm font-semibold">Logout</span>
-                <span className="text-xs text-red-400">Sign out</span>
-            </div>
+            <span className="text-base leading-none">⎋</span>
+            <span className="text-sm font-semibold">Logout</span>
         </div>
     )
 }

@@ -40,8 +40,8 @@ const getMsg = asyncHandeler(async (req, res) => {
         .json(
             new apiResponse(
                 200,
-                "All Messages fetched successfully",
                 allMsg,
+                "All Messages fetched successfully",
                 req.originalUrl
             )
         );

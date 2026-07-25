@@ -34,6 +34,11 @@ const messageSchema = new mongoose.Schema(
                     minute: "2-digit",
                 }),
         },
+        status: {
+            type: String,
+            enum: ["sent","seen"],
+            default: "sent",
+        },
     },
     { timestamps: true }
 );
