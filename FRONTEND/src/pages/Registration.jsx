@@ -280,7 +280,7 @@ function Registration() {
           <div className="mt-6 text-center">
             <p className="text-gray-500 text-sm mb-1.5">Already have an account?</p>
             <button
-              onClick={() => navigate("/login")}
+              onClick={() => navigate("/")}
               className="text-purple-400 font-medium text-sm sm:text-base hover:text-purple-300 hover:underline transition-colors duration-200 cursor-pointer"
             >
               Login
