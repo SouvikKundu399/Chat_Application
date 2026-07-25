@@ -8,7 +8,7 @@ import asyncHandeler from "../utils/asynHandler.utils.js";
 // Using a Map to store OTPs temporarily
 const otpStore = new Map();
 
-const generateOTP = asyncHandeler(async (phoneNum) => {
+const generateOTP = async (phoneNum) => {
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
     const hashedOTP = await bcrypt.hash(otp, 10);
 
@@ -19,7 +19,7 @@ const generateOTP = asyncHandeler(async (phoneNum) => {
 
     console.log(`OTP for ${phoneNum}: ${otp}`);
     return otp;
-});
+};
 
 //  Send OTP Email
 const sendOTP = asyncHandeler(async (req, res) => {
