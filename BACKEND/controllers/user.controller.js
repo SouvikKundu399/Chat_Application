@@ -57,7 +57,7 @@ const registerUser = asyncHandeler(async (req, res) => {
         fullName,
         avatar: avatar?.secure_url,
         phoneNum,
-        mail
+        mail,
     });
 
     if (!newUser) {

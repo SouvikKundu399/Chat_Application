@@ -1,18 +1,52 @@
-import React, { useState,useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { socket } from '../socket'
 
-function SendMsg({ roomId, chatId }) {
+const TYPING_IDLE_MS = 2000
+
+function SendMsg({ roomId: roomIdProp, chatId: chatIdProp }) {
   const [message, setMessage] = useState("")
+  const typingTimeoutRef = useRef(null)
+
+  // Fall back to sessionStorage without mutating the incoming props directly
+  // (reassigning a function parameter works but is easy to accidentally
+  // shadow/break later — deriving a separate value is clearer).
+  const roomId = roomIdProp || sessionStorage.getItem("roomId")
+  const chatId = chatIdProp || sessionStorage.getItem("chatId")
 
   useEffect(() => {
-
     if (!socket.connected) {
       socket.connect();
-      
     }
   }, []);
-  if(!roomId) roomId = sessionStorage.getItem("roomId");
-  if(!chatId) chatId = sessionStorage.getItem("chatId")
+
+  // If this component unmounts mid-type (user navigates away, chat closes),
+  // make sure the peer's "typing..." indicator doesn't get stuck on forever.
+  useEffect(() => {
+    return () => {
+      clearTimeout(typingTimeoutRef.current)
+      if (roomId) socket.emit("stop-typing", { roomId })
+    }
+  }, [roomId])
+
+  const stopTyping = () => {
+    clearTimeout(typingTimeoutRef.current)
+    typingTimeoutRef.current = null
+    if (roomId) socket.emit("stop-typing", { roomId })
+  }
+
+  const handleChange = (e) => {
+    setMessage(e.target.value)
+
+    if (!roomId) return
+
+    socket.emit("typing", { roomId })
+
+    // Debounce: only fire stop-typing after the user's actually paused,
+    // not on every keystroke.
+    clearTimeout(typingTimeoutRef.current)
+    typingTimeoutRef.current = setTimeout(stopTyping, TYPING_IDLE_MS)
+  }
+
   const handleSubmit = (e) => {
     e.preventDefault()
 
@@ -31,6 +65,7 @@ function SendMsg({ roomId, chatId }) {
         message,
         roomId
       })
+      stopTyping()
       setMessage("")
     } catch (error) {
       console.error('Error sending message:', error)
@@ -48,7 +83,7 @@ function SendMsg({ roomId, chatId }) {
         type="text"
         placeholder="Type a message"
         value={message}
-        onChange={(e) => setMessage(e.target.value)}
+        onChange={handleChange}
         className="
           flex-1 px-4 py-2.5 md:py-2.5
           rounded-full bg-white/5 border border-white/15

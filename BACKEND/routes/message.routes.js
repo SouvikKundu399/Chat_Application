@@ -1,6 +1,6 @@
 import router from "express";
 import {
-    sendMsg,
+    // sendMsg,
     getMsg,
     deleteMsg,
     editMsg,
@@ -15,10 +15,10 @@ messageRouter.route("/").post(
     getChatByUser
 )
 
-messageRouter.route("/sendMsg/:contactId").post(
-    authentication,
-    sendMsg
-)
+// messageRouter.route("/sendMsg/:contactId").post(
+//     authentication,
+//     sendMsg
+// )
 
 messageRouter.route("/getMsg/:chatId").post(
     authentication,

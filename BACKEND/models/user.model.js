@@ -21,7 +21,16 @@ const userSchema = new Schema({
         lowercase: true,
         trim: true,
         required: true
-    }
+    },
+    status: {
+        type: String,
+        enum: ["online", "offline"],
+        default: "offline",
+    },
+    lastSeen: {
+        type: Date,
+        default: Date.now,
+    },
 
 }, {
     timestamps: true

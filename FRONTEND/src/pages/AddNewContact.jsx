@@ -22,6 +22,7 @@ function AddNewContact() {
     )
       .then(() => {
         alert("Contact Added Successfully")
+        
         navigate("/allcontacts")
       })
       .catch(() => {
