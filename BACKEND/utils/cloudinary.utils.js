@@ -11,15 +11,18 @@ cloudinary.config({
     api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
-const uploadOnCloudinary = async (fileBuffer) => {
+const uploadOnCloudinary = async (fileBuffer, options = {}) => {
     try {
         if (!fileBuffer) return null;
 
+        const uploadOptions = {
+            resource_type: options.resourceType || "auto",
+            ...(options.folder ? { folder: options.folder } : {}),
+        };
+
         const response = await new Promise((resolve, reject) => {
             const uploadStream = cloudinary.uploader.upload_stream(
-                {
-                    resource_type: "auto",
-                },
+                uploadOptions,
                 (error, result) => {
                     if (error) return reject(error);
                     resolve(result);
@@ -29,11 +32,9 @@ const uploadOnCloudinary = async (fileBuffer) => {
             streamifier.createReadStream(fileBuffer).pipe(uploadStream);
         });
 
-        console.log("File uploaded on Cloudinary:", response);
-
         return response;
     } catch (error) {
-        console.log("Error uploading to Cloudinary:", error.message);
+        console.error("Error uploading to Cloudinary:", error.message);
         return null;
     }
 };

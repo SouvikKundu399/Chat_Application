@@ -1,72 +1,221 @@
-import dotenv from "dotenv"
+import dotenv from "dotenv";
 dotenv.config({
-    path: "./.env"
-})
+    path: "./.env",
+});
 
-import connectDB from "./db/index.js"
-import { createServer } from 'node:http';
-import { Server } from 'socket.io';
-import { app } from "./app.js"
+import mongoose from "mongoose";
+import { createServer } from "node:http";
+import { Server } from "socket.io";
+import connectDB from "./db/index.js";
+import { app } from "./app.js";
 import socketAuth from "./middlewares/socketAuth.middleware.js";
-import { deleteMsg, editMsg, sendMsg } from "./controllers/message.controller.js";
+import {
+    deleteMsg,
+    editMsg,
+    sendMsg,
+    verifyChatMembership,
+} from "./controllers/message.controller.js";
 import Chat from "./models/chats.model.js";
 import Message from "./models/message.model.js";
 import User from "./models/user.model.js";
 
-
 const server = createServer(app);
 
+const allowedOrigins = [
+    process.env.LOCAL_URL,
+    process.env.VITE_FRONTEND_URL,
+    ...(process.env.NODE_ENV !== "production" ? ["http://localhost:5173"] : []),
+].filter(Boolean);
 
 const io = new Server(server, {
     cors: {
-        origin: [
-            process.env.LOCAL_URL,
-            process.env.VITE_FRONTEND_URL,
-        ],
-        methods: "GET,POST,PUT,DELETE,PATCH",
-        credentials: true
-    }
+        origin: allowedOrigins,
+        methods: ["GET", "POST", "PUT", "DELETE", "PATCH"],
+        credentials: true,
+    },
 });
 
-io.use(socketAuth)
+app.set("io", io);
+io.use(socketAuth);
 
-// Tracks every active socket connection per user (Map<userId, Set<socketId>>).
-// A user can have multiple tabs/devices open at once — we only want to flip
-// them to "offline" once ALL of their sockets have disconnected, not the
-// first one that closes.
+// Single-instance in-memory connection tracking:
+// Map<userId, Set<socketId>>
 const onlineUsers = new Map();
 
-// Tracks live typing state per room so a stale "typing" indicator can't get
-// stuck on if a "stop-typing" event is ever dropped (e.g. tab closed while
-// mid-type). Map<roomId, Map<userId, timeoutHandle>>
+// Short grace period on unexpected/refresh disconnects so F5 doesn't flicker offline->online
+const OFFLINE_GRACE_MS = 2500;
+const offlineTimers = new Map(); // Map<userId, timeoutHandle>
+
+// Typing debounce timers per room: Map<roomId, Map<userId, timeoutHandle>>
 const typingTimers = new Map();
 
 const clearTypingTimer = (roomId, userId) => {
-    const roomTimers = typingTimers.get(roomId);
+    const key = String(roomId);
+    const roomTimers = typingTimers.get(key);
     if (!roomTimers) return;
     const existing = roomTimers.get(userId);
     if (existing) clearTimeout(existing);
     roomTimers.delete(userId);
-    if (roomTimers.size === 0) typingTimers.delete(roomId);
+    if (roomTimers.size === 0) typingTimers.delete(key);
 };
 
+const clearAllTypingTimersForUser = (userId) => {
+    for (const [roomId, roomTimers] of typingTimers.entries()) {
+        if (roomTimers.has(userId)) {
+            clearTimeout(roomTimers.get(userId));
+            roomTimers.delete(userId);
+            io.to(roomId).emit("user-stop-typing", { userId, roomId });
+            if (roomTimers.size === 0) typingTimers.delete(roomId);
+        }
+    }
+};
 
-// socket io connection
-io.on("connection", async (socket) => {
-    const currentUserId = socket.user?._id?.toString();
-    if (!currentUserId) {
-        socket.disconnect();
+const getContactIdsForUser = async (userId) => {
+    const chats = await Chat.find({ members: userId }).select("members").lean();
+    const contactSet = new Set();
+    chats.forEach((chat) => {
+        (chat.members || []).forEach((memberId) => {
+            const idStr = memberId.toString();
+            if (idStr !== userId) {
+                contactSet.add(idStr);
+            }
+        });
+    });
+    return Array.from(contactSet);
+};
+
+const emitPresenceToContacts = async (userId, payload) => {
+    const contactIds = await getContactIdsForUser(userId);
+    contactIds.forEach((contactId) => {
+        io.to(`user:${contactId}`).emit("user-status", payload);
+    });
+};
+
+const markUserOffline = async (userId) => {
+    // Abort if user reconnected before the grace timer fired
+    if (onlineUsers.has(userId) && onlineUsers.get(userId).size > 0) {
         return;
     }
 
-    // Register this connection against the user.
+    const lastSeen = new Date();
+    const offlineUser = await User.findByIdAndUpdate(
+        userId,
+        { status: "offline", lastSeen },
+        { new: true }
+    );
+
+    if (offlineUser) {
+        await emitPresenceToContacts(userId, {
+            userId,
+            status: "offline",
+            lastSeen: offlineUser.lastSeen,
+        });
+    }
+};
+
+const disconnectSessionSockets = async (userId, jti = null) => {
+    const socketsSet = onlineUsers.get(userId);
+    if (!socketsSet) return;
+
+    const toDisconnect = [];
+    for (const socketId of socketsSet) {
+        const s = io.sockets.sockets.get(socketId);
+        if (!s) continue;
+        if (!jti || s.tokenJti === jti) {
+            toDisconnect.push(s);
+        }
+    }
+
+    toDisconnect.forEach((s) => {
+        s.data.forceLogout = true;
+        socketsSet.delete(s.id);
+        s.disconnect(true);
+    });
+
+    if (socketsSet.size === 0) {
+        onlineUsers.delete(userId);
+        const pending = offlineTimers.get(userId);
+        if (pending) {
+            clearTimeout(pending);
+            offlineTimers.delete(userId);
+        }
+        clearAllTypingTimersForUser(userId);
+        await markUserOffline(userId);
+    }
+};
+
+app.set("disconnectSessionSockets", disconnectSessionSockets);
+
+// Deliver pending "sent" messages when a recipient comes online
+const syncPendingDeliveriesForUser = async (userId) => {
+    const chats = await Chat.find({ members: userId }).select("_id members").lean();
+    if (!chats.length) return;
+
+    const chatIds = chats.map((c) => c._id);
+    const pendingMsgs = await Message.find({
+        chatId: { $in: chatIds },
+        senderId: { $ne: userId },
+        status: "sent",
+    })
+        .select("_id chatId senderId")
+        .lean();
+
+    if (!pendingMsgs.length) return;
+
+    const now = new Date();
+    const pendingIds = pendingMsgs.map((m) => m._id);
+
+    await Message.updateMany(
+        { _id: { $in: pendingIds }, status: "sent" },
+        { $set: { status: "delivered", deliveredAt: now } }
+    );
+
+    // Group by chatId to notify participants accurately
+    const byChat = new Map();
+    pendingMsgs.forEach((m) => {
+        const cId = m.chatId.toString();
+        if (!byChat.has(cId)) {
+            byChat.set(cId, { senderId: m.senderId.toString(), messageIds: [] });
+        }
+        byChat.get(cId).messageIds.push(m._id);
+    });
+
+    for (const [chatId, info] of byChat.entries()) {
+        io.to(`user:${info.senderId}`).emit("message-status-bulk", {
+            chatId,
+            messageIds: info.messageIds,
+            status: "delivered",
+        });
+        io.to(`user:${userId}`).emit("message-status-bulk", {
+            chatId,
+            messageIds: info.messageIds,
+            status: "delivered",
+        });
+    }
+};
+
+io.on("connection", async (socket) => {
+    const currentUserId = socket.user?._id?.toString();
+    if (!currentUserId) {
+        socket.disconnect(true);
+        return;
+    }
+
+    // Personal room for user-targeted events (messages, status updates, presence)
+    socket.join(`user:${currentUserId}`);
+
+    // Cancel any pending offline grace timer if the user just refreshed/reconnected
+    const pendingOffline = offlineTimers.get(currentUserId);
+    if (pendingOffline) {
+        clearTimeout(pendingOffline);
+        offlineTimers.delete(currentUserId);
+    }
+
     if (!onlineUsers.has(currentUserId)) {
         onlineUsers.set(currentUserId, new Set());
     }
     onlineUsers.get(currentUserId).add(socket.id);
 
-    // Only the FIRST active connection for this user flips them online and
-    // broadcasts it — a second tab opening shouldn't re-trigger this.
     if (onlineUsers.get(currentUserId).size === 1) {
         try {
             const onlineUser = await User.findByIdAndUpdate(
@@ -75,215 +224,343 @@ io.on("connection", async (socket) => {
                 { new: true }
             );
             if (onlineUser) {
-                io.emit("user-status", { userId: currentUserId, status: "online" });
-                console.log(`${onlineUser.fullName || currentUserId} is online`);
+                await emitPresenceToContacts(currentUserId, {
+                    userId: currentUserId,
+                    status: "online",
+                    lastSeen: onlineUser.lastSeen,
+                });
             }
         } catch (error) {
-            console.error("Error setting user online:", error);
+            console.error("Error setting user online:", error.message);
         }
     }
 
-    // Lets a client ask for a peer's current status on demand — e.g. when
-    // opening a chat, so the header doesn't wait for the next status change
-    // event to know whether the other person is online right now.
-    socket.on("get-status", async ({ userId }) => {
-        try {
-            if (!userId) return;
+    // Transition any messages sent while offline to "delivered" now that user has an active socket
+    syncPendingDeliveriesForUser(currentUserId).catch((err) =>
+        console.error("Pending delivery sync error:", err.message)
+    );
 
-            if (onlineUsers.has(userId)) {
-                socket.emit("user-status", { userId, status: "online" });
+    socket.on("get-status", async ({ userId } = {}) => {
+        try {
+            if (!userId || !mongoose.Types.ObjectId.isValid(userId)) return;
+            const targetId = String(userId);
+
+            if (targetId !== currentUserId) {
+                const sharedChat = await Chat.exists({
+                    members: { $all: [currentUserId, targetId] },
+                });
+                if (!sharedChat) return;
+            }
+
+            if (onlineUsers.has(targetId) && onlineUsers.get(targetId).size > 0) {
+                socket.emit("user-status", { userId: targetId, status: "online" });
                 return;
             }
 
-            const user = await User.findById(userId).select("status lastSeen");
+            const user = await User.findById(targetId).select("lastSeen");
             socket.emit("user-status", {
-                userId,
+                userId: targetId,
                 status: "offline",
                 lastSeen: user?.lastSeen ?? null,
             });
         } catch (error) {
-            console.error("Get status error:", error);
+            console.error("Get status error:", error.message);
         }
     });
 
-    socket.on("join-room", (roomId) => {
+    socket.on("join-room", async (roomId, ack) => {
         try {
-            if (!roomId) return;
-            socket.join(roomId);
-            console.log(`User joined roomId: ${roomId}`);
+            if (!roomId) {
+                if (typeof ack === "function") ack({ ok: false, error: "Room ID is required" });
+                return;
+            }
+
+            await verifyChatMembership(roomId, currentUserId);
+            await socket.join(String(roomId));
+
+            if (typeof ack === "function") ack({ ok: true, roomId: String(roomId) });
         } catch (error) {
-            console.error('Error joining room:', error);
+            const msg = error?.message || "Unauthorized room access";
+            socket.emit("error", msg);
+            if (typeof ack === "function") ack({ ok: false, error: msg });
         }
     });
 
-    socket.on("send-message", async ({ chatId, message, roomId }) => {
+    socket.on("send-message", async ({ chatId, message, roomId } = {}, ack) => {
         try {
-            if (!chatId || !roomId || !message?.trim()) return;
+            if (!chatId || !message?.trim()) {
+                const msg = "Chat ID and message content are required";
+                if (typeof ack === "function") ack({ ok: false, error: msg });
+                return;
+            }
 
-            const newMessage = await sendMsg(currentUserId, chatId, message);
+            if (roomId && String(roomId) !== String(chatId)) {
+                throw new Error("Room ID does not match Chat ID");
+            }
 
-            await Chat.findByIdAndUpdate(
+            const { newMessage, chat, lastMessage } = await sendMsg(
+                currentUserId,
                 chatId,
-                {
-                    lastMessage: {
-                        text: newMessage.message,
-                        sender: currentUserId,
-                        sentAt: newMessage.createdAt,
-                    },
-                },
-                { new: true }
+                message
             );
 
-            io.to(roomId).emit("new-message", newMessage);
+            chat.members.forEach((memberId) => {
+                const mId = memberId.toString();
+                io.to(`user:${mId}`).emit("new-message", newMessage);
+                io.to(`user:${mId}`).emit("chat-last-message", {
+                    chatId: String(chatId),
+                    lastMessage,
+                });
+            });
 
-            // Sending a message implies typing has stopped — clean up
-            // immediately instead of waiting for the idle timeout.
-            clearTypingTimer(roomId, currentUserId);
-            socket.to(roomId).emit("user-stop-typing", { userId: currentUserId, roomId });
+            clearTypingTimer(String(chatId), currentUserId);
+            socket.to(String(chatId)).emit("user-stop-typing", {
+                userId: currentUserId,
+                roomId: String(chatId),
+            });
 
+            if (typeof ack === "function") {
+                ack({ ok: true, message: newMessage });
+            }
         } catch (err) {
-            console.error("Send message error:", err);
-            socket.emit("error", "Failed to send message");
+            const msg = err?.message || "Failed to send message";
+            socket.emit("error", msg);
+            if (typeof ack === "function") ack({ ok: false, error: msg });
         }
     });
 
-    // Marks every unseen message in a chat (from the other person) as seen,
-    // and tells everyone in the room which message ids just changed status.
-    // This is the only status transition the app tracks: sent -> seen.
-    socket.on("mark-seen", async ({ chatId, roomId }) => {
+    // Reliable recipient receipt acknowledgement: sent -> delivered
+    socket.on("ack-delivered", async ({ messageIds, messageId, chatId } = {}) => {
         try {
-            if (!chatId || !roomId) return;
+            const targetChatId = chatId;
+            if (!targetChatId) return;
+
+            const chat = await verifyChatMembership(targetChatId, currentUserId);
+
+            const rawIds = Array.isArray(messageIds)
+                ? messageIds
+                : messageId
+                ? [messageId]
+                : [];
+            const validIds = rawIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
+            if (!validIds.length) return;
+
+            const toDeliver = await Message.find({
+                _id: { $in: validIds },
+                chatId: targetChatId,
+                senderId: { $ne: currentUserId },
+                status: "sent",
+            })
+                .select("_id")
+                .lean();
+
+            if (!toDeliver.length) return;
+
+            const deliveredIds = toDeliver.map((m) => m._id);
+            await Message.updateMany(
+                { _id: { $in: deliveredIds }, status: "sent" },
+                { $set: { status: "delivered", deliveredAt: new Date() } }
+            );
+
+            chat.members.forEach((memberId) => {
+                io.to(`user:${memberId.toString()}`).emit("message-status-bulk", {
+                    chatId: String(targetChatId),
+                    messageIds: deliveredIds,
+                    status: "delivered",
+                });
+            });
+        } catch (error) {
+            console.error("Ack delivered error:", error.message);
+        }
+    });
+
+    // Marks messages as seen only when recipient explicitly views the conversation
+    socket.on("mark-seen", async ({ chatId, roomId } = {}) => {
+        try {
+            const targetChatId = chatId || roomId;
+            if (!targetChatId) return;
+
+            const chat = await verifyChatMembership(targetChatId, currentUserId);
 
             const unseen = await Message.find({
-                chatId,
+                chatId: targetChatId,
                 senderId: { $ne: currentUserId },
-                status: { $ne: "seen" }
-            }).select("_id");
+                status: { $in: ["sent", "delivered"] },
+            })
+                .select("_id deliveredAt")
+                .lean();
 
             if (!unseen.length) return;
 
+            const now = new Date();
             const messageIds = unseen.map((m) => m._id);
 
             await Message.updateMany(
-                { _id: { $in: messageIds } },
-                { $set: { status: "seen" } }
+                { _id: { $in: messageIds }, status: { $ne: "seen" } },
+                { $set: { status: "seen", seenAt: now } }
             );
 
-            io.to(roomId).emit("message-status-bulk", {
-                messageIds,
-                status: "seen"
+            chat.members.forEach((memberId) => {
+                io.to(`user:${memberId.toString()}`).emit("message-status-bulk", {
+                    chatId: String(targetChatId),
+                    messageIds,
+                    status: "seen",
+                });
             });
-
         } catch (error) {
-            console.error("Mark seen error:", error);
+            console.error("Mark seen error:", error.message);
         }
     });
 
-    socket.on("delete-message", async ({ msgId, roomId }) => {
+    socket.on("delete-message", async ({ msgId, roomId } = {}, ack) => {
         try {
-            if (!msgId || !roomId) return;
-            const deleteMessage = await deleteMsg(msgId)
-            if (deleteMessage) {
-                io.to(roomId).emit("deleted-msgId", msgId)
-            }
-        } catch (err) {
-            console.error("Delete message error:", err);
-            socket.emit("error", "Failed to delete message");
-        }
-    })
+            if (!msgId) return;
 
-    socket.on("edit-msg", async ({ editingId: msgID, editText: newMsg, roomId }) => {
+            const { chatId, chat, updatedLastMessage } = await deleteMsg(
+                msgId,
+                currentUserId,
+                roomId || null
+            );
+
+            chat.members.forEach((memberId) => {
+                const mId = memberId.toString();
+                io.to(`user:${mId}`).emit("deleted-msgId", msgId);
+                io.to(`user:${mId}`).emit("chat-last-message", {
+                    chatId,
+                    lastMessage: updatedLastMessage,
+                });
+            });
+
+            if (typeof ack === "function") ack({ ok: true, msgId });
+        } catch (err) {
+            const msg = err?.message || "Failed to delete message";
+            socket.emit("error", msg);
+            if (typeof ack === "function") ack({ ok: false, error: msg });
+        }
+    });
+
+    socket.on("edit-msg", async ({ editingId: msgID, editText: newMsg, roomId } = {}, ack) => {
         try {
-            if (!msgID || !newMsg?.trim() || !roomId) return;
+            if (!msgID || !newMsg?.trim()) return;
 
-            const editMessage = await editMsg(msgID, newMsg, currentUserId)
-            io.to(roomId).emit("updated-msg", { editMessage, msgID })
+            const { updatedMsg, chatId, chat, updatedLastMessage } = await editMsg(
+                msgID,
+                newMsg,
+                currentUserId,
+                roomId || null
+            );
+
+            chat.members.forEach((memberId) => {
+                const mId = memberId.toString();
+                io.to(`user:${mId}`).emit("updated-msg", {
+                    editMessage: updatedMsg,
+                    msgID,
+                });
+                io.to(`user:${mId}`).emit("chat-last-message", {
+                    chatId,
+                    lastMessage: updatedLastMessage,
+                });
+            });
+
+            if (typeof ack === "function") ack({ ok: true, message: updatedMsg });
         } catch (err) {
-            console.error("Edit message error:", err);
-            socket.emit("error", "Failed to edit message");
+            const msg = err?.message || "Failed to edit message";
+            socket.emit("error", msg);
+            if (typeof ack === "function") ack({ ok: false, error: msg });
         }
-    })
+    });
 
-    // --- Typing status ---
-    // "typing" is re-emitted by the client on every keystroke, so we debounce
-    // server-side: each new event pushes out an auto "stop-typing" timeout,
-    // guaranteeing the indicator clears itself even if the client never
-    // explicitly sends stop-typing (closed tab, crashed, lost connection, etc).
-    socket.on("typing", ({ roomId }) => {
+    socket.on("typing", ({ roomId } = {}) => {
         if (!roomId) return;
+        const roomKey = String(roomId);
+        if (!socket.rooms.has(roomKey)) return;
 
-        socket.to(roomId).emit("user-typing", { userId: currentUserId, roomId });
+        socket.to(roomKey).emit("user-typing", { userId: currentUserId, roomId: roomKey });
 
-        if (!typingTimers.has(roomId)) typingTimers.set(roomId, new Map());
-        const roomTimers = typingTimers.get(roomId);
+        if (!typingTimers.has(roomKey)) typingTimers.set(roomKey, new Map());
+        const roomTimers = typingTimers.get(roomKey);
 
         clearTimeout(roomTimers.get(currentUserId));
         const timeout = setTimeout(() => {
-            socket.to(roomId).emit("user-stop-typing", { userId: currentUserId, roomId });
+            socket.to(roomKey).emit("user-stop-typing", {
+                userId: currentUserId,
+                roomId: roomKey,
+            });
             roomTimers.delete(currentUserId);
+            if (roomTimers.size === 0) typingTimers.delete(roomKey);
         }, 3000);
 
         roomTimers.set(currentUserId, timeout);
     });
 
-    socket.on("stop-typing", ({ roomId }) => {
+    socket.on("stop-typing", ({ roomId } = {}) => {
         if (!roomId) return;
-        clearTypingTimer(roomId, currentUserId);
-        socket.to(roomId).emit("user-stop-typing", { userId: currentUserId, roomId });
+        const roomKey = String(roomId);
+        if (!socket.rooms.has(roomKey)) return;
+
+        clearTypingTimer(roomKey, currentUserId);
+        socket.to(roomKey).emit("user-stop-typing", {
+            userId: currentUserId,
+            roomId: roomKey,
+        });
     });
 
     socket.on("leave-room", (roomId) => {
         try {
             if (!roomId) return;
-            clearTypingTimer(roomId, currentUserId);
-            socket.to(roomId).emit("user-stop-typing", { userId: currentUserId, roomId });
-            socket.leave(roomId);
+            const roomKey = String(roomId);
+            clearTypingTimer(roomKey, currentUserId);
+            socket.to(roomKey).emit("user-stop-typing", {
+                userId: currentUserId,
+                roomId: roomKey,
+            });
+            socket.leave(roomKey);
         } catch (error) {
-            console.error('Error leaving room:', error);
+            console.error("Error leaving room:", error.message);
         }
     });
 
     socket.on("disconnect", async () => {
         try {
+            clearAllTypingTimersForUser(currentUserId);
+
             const sockets = onlineUsers.get(currentUserId);
             if (!sockets) return;
 
             sockets.delete(socket.id);
 
-            // Only flip to offline once every connection for this user is gone.
             if (sockets.size === 0) {
                 onlineUsers.delete(currentUserId);
 
-                const offlineUser = await User.findByIdAndUpdate(
-                    currentUserId,
-                    { status: "offline", lastSeen: new Date() },
-                    { new: true }
-                );
+                if (socket.data?.forceLogout) {
+                    await markUserOffline(currentUserId);
+                } else {
+                    const timer = setTimeout(() => {
+                        offlineTimers.delete(currentUserId);
+                        markUserOffline(currentUserId).catch((err) =>
+                            console.error("Offline update error:", err.message)
+                        );
+                    }, OFFLINE_GRACE_MS);
 
-                if (offlineUser) {
-                    io.emit("user-status", {
-                        userId: currentUserId,
-                        status: "offline",
-                        lastSeen: offlineUser.lastSeen,
-                    });
-                    console.log(`${offlineUser.fullName || currentUserId} is offline`);
+                    if (timer.unref) timer.unref();
+                    offlineTimers.set(currentUserId, timer);
                 }
             }
-
-            console.log("disconnected", socket.id)
         } catch (error) {
-            console.error('Error on disconnect:', error);
+            console.error("Error on disconnect:", error.message);
         }
-    })
-
+    });
 });
 
 connectDB()
-    .then(() => {
+    .then(async () => {
+        // Clear any stale "online" state left behind from an abrupt process restart
+        await User.updateMany({ status: "online" }, { $set: { status: "offline" } });
+
         server.listen(process.env.PORT || 8000, () => {
-            console.log("Server is created")
-        })
+            console.log(`Server is running on port ${process.env.PORT || 8000}`);
+        });
     })
     .catch((error) => {
-        console.log("Failed to connect DB", error)
-    })
+        console.error("Failed to connect DB:", error.message);
+    });

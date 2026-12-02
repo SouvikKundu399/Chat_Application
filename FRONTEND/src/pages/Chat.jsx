@@ -1,508 +1,1052 @@
-import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react'
-import { useNavigate } from "react-router-dom"
-import axios from 'axios'
-import SendMsg from '../components/SendMsg'
-import { socket } from '../socket'
-import { getRoomId } from '../redux/auth/authSlice.js'
-import { useDispatch } from 'react-redux'
+import React, {
+    useEffect,
+    useMemo,
+    useRef,
+    useState,
+    useCallback,
+} from "react";
+import { useNavigate, useParams } from "react-router-dom";
+import { useDispatch, useSelector } from "react-redux";
+import axios from "axios";
+import {
+    ArrowLeft,
+    ArrowDown,
+    Check,
+    CheckCheck,
+    Copy,
+    Download,
+    FileText,
+    Loader2,
+    MessageSquare,
+    Pencil,
+    Trash2,
+    X,
+    AlertCircle,
+} from "lucide-react";
+import SendMsg from "../components/SendMsg";
+import Sidebar from "../components/Sidebar";
+import Avatar from "../components/Avatar";
+import ConfirmModal from "../components/ConfirmModal";
+import { socket, connectSocket } from "../socket";
+import { Base_URL } from "../config";
+import {
+    clearConnectionUnread,
+    getChatId,
+    getPeerUser,
+    getRoomId,
+    getSavedAs,
+    updateConnectionNickname,
+} from "../redux/auth/authSlice.js";
 
-// Safely parse a JSON value from sessionStorage without throwing on bad/missing data
+const PAGE_LIMIT = 50;
+
 const readSessionJSON = (key) => {
-  try {
-    const raw = sessionStorage.getItem(key)
-    return raw ? JSON.parse(raw) : null
-  } catch (error) {
-    console.error(`Failed to parse sessionStorage["${key}"]:`, error)
-    return null
-  }
-}
+    try {
+        const raw = sessionStorage.getItem(key);
+        return raw ? JSON.parse(raw) : null;
+    } catch {
+        return null;
+    }
+};
+
+const formatFileSize = (bytes) => {
+    if (!bytes) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
 
 function Chat() {
-  const navigate = useNavigate()
-  const Base_URL = import.meta.env.VITE_BACKEND_URL
-  const dispatch = useDispatch()
+    const navigate = useNavigate();
+    const dispatch = useDispatch();
+    const { id: routeChatId } = useParams();
 
-  // Read chatId once — if it's ever missing we bail out below instead of
-  // silently rendering a broken chat screen.
-  const [chatId] = useState(() => sessionStorage.getItem("chatId"))
-  const roomId = chatId
+    const chatId = routeChatId || sessionStorage.getItem("chatId");
+    const roomId = chatId;
 
-  // currentUser / peerUser / memberName only need to be read once on mount;
-  // reading + JSON.parsing sessionStorage on every render was wasted work
-  // and would throw if the stored value was ever malformed.
-  const [currentUser] = useState(() => readSessionJSON("currentUser"))
-  const [peerUser] = useState(() => readSessionJSON("peerUser"))
-  const [memberName] = useState(() => sessionStorage.getItem("savedAs"))
+    const reduxUser = useSelector((state) => state.auth.currentUser);
+    const connections = useSelector((state) => state.auth.connections);
+    const reduxPeerUser = useSelector((state) => state.auth.peerUser);
+    const reduxSavedAs = useSelector((state) => state.auth.savedAs);
 
-  const [allChat, setAllChat] = useState([])
-  const [editingId, setEditingId] = useState(null)
-  const [editText, setEditText] = useState("")
-  const [isLoading, setIsLoading] = useState(true)
+    const currentUser = useMemo(
+        () => reduxUser || readSessionJSON("currentUser"),
+        [reduxUser]
+    );
 
-  // Presence + typing state for the person we're chatting with.
-  const [peerStatus, setPeerStatus] = useState({
-    isOnline: peerUser?.status === "online",
-    lastSeen: peerUser?.lastSeen ?? null,
-  })
-  const [isPeerTyping, setIsPeerTyping] = useState(false)
+    const matchedConnection = useMemo(
+        () =>
+            connections.find((c) => String(c.chatId) === String(chatId)) || null,
+        [connections, chatId]
+    );
 
-  const chatEndRef = useRef(null)
-  const isTabVisibleRef = useRef(document.visibilityState === "visible")
+    const peerUser = useMemo(() => {
+        if (matchedConnection?.user) return matchedConnection.user;
+        if (reduxPeerUser) return reduxPeerUser;
+        return readSessionJSON("peerUser");
+    }, [matchedConnection, reduxPeerUser]);
 
-  const formatTime = (date) => {
-    if (!date) return ""
-    return new Date(date).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    })
-  }
+    const memberName =
+        matchedConnection?.savedAs ||
+        reduxSavedAs ||
+        sessionStorage.getItem("savedAs") ||
+        peerUser?.fullName ||
+        "Contact";
 
-  const formatDateLabel = (dateStr) => {
-    const msgDate = new Date(dateStr)
-    const today = new Date()
-    const yesterday = new Date()
-    yesterday.setDate(today.getDate() - 1)
+    const actualPeerName =
+        matchedConnection?.actualName || peerUser?.fullName || "";
 
-    if (msgDate.toDateString() === today.toDateString()) return "Today"
-    if (msgDate.toDateString() === yesterday.toDateString()) return "Yesterday"
+    const [allChat, setAllChat] = useState([]);
+    const [isLoading, setIsLoading] = useState(true);
+    const [loadingOlder, setLoadingOlder] = useState(false);
+    const [hasMoreOlder, setHasMoreOlder] = useState(false);
+    const [errorBanner, setErrorBanner] = useState("");
 
-    return msgDate.toLocaleDateString("en-GB", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-    })
-  }
+    const [editingId, setEditingId] = useState(null);
+    const [editText, setEditText] = useState("");
+    const [copiedId, setCopiedId] = useState(null);
 
-  // "Last seen 2 minutes ago" / "Last seen 3:45 PM" style label.
-  const formatLastSeen = (date) => {
-    if (!date) return "Offline"
-    const diffMs = Date.now() - new Date(date).getTime()
-    const diffMins = Math.floor(diffMs / 60000)
+    const [deleteTargetId, setDeleteTargetId] = useState(null);
+    const [isDeleting, setIsDeleting] = useState(false);
 
-    if (diffMins < 1) return "Last seen just now"
-    if (diffMins < 60) return `Last seen ${diffMins}m ago`
-    return `Last seen ${formatTime(date)}`
-  }
+    const [lightboxUrl, setLightboxUrl] = useState(null);
 
-  const handelAllChat = useCallback(() => {
-    if (!chatId) return
-    setIsLoading(true)
-    axios
-      .post(`${Base_URL}/msg/getMsg/${chatId}`, {}, { withCredentials: true })
-      .then((res) => {
-        setAllChat(res.data.data || [])
-      })
-      .catch((error) => {
-        console.error("Failed to fetch chat history:", error)
-        alert("Sorry, failed to fetch your info")
-      })
-      .finally(() => setIsLoading(false))
-  }, [Base_URL, chatId])
+    // Inline nickname edit in header
+    const [isEditingHeaderNick, setIsEditingHeaderNick] = useState(false);
+    const [headerNickDraft, setHeaderNickDraft] = useState("");
+    const [savingHeaderNick, setSavingHeaderNick] = useState(false);
 
-  // Guard: if the required identifiers are missing, don't try to stand up a
-  // socket room with undefined values — send the user back instead.
-  useEffect(() => {
-    if (!chatId || !currentUser) {
-      navigate("/allcontacts")
-    }
-  }, [chatId, currentUser, navigate])
+    // Presence + typing state
+    const [peerStatus, setPeerStatus] = useState({
+        isOnline: peerUser?.status === "online",
+        lastSeen: peerUser?.lastSeen ?? null,
+    });
+    const [isPeerTyping, setIsPeerTyping] = useState(false);
 
-  // Register redux room id once, instead of dispatching on every render.
-  useEffect(() => {
-    if (!roomId) return
-    dispatch(getRoomId(roomId))
-    sessionStorage.setItem("roomId", roomId)
-  }, [dispatch, roomId])
+    // Smart scroll tracking
+    const scrollContainerRef = useRef(null);
+    const chatEndRef = useRef(null);
+    const isNearBottomRef = useRef(true);
+    const isTabVisibleRef = useRef(document.visibilityState === "visible");
+    const [newMsgIndicator, setNewMsgIndicator] = useState(false);
 
-  // Track tab visibility so we only auto mark-as-seen when the user is
-  // actually looking at the chat, and correctly re-sync on refocus.
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      const visible = document.visibilityState === "visible"
-      isTabVisibleRef.current = visible
-      if (visible && chatId && roomId) {
-        socket.emit("mark-seen", { chatId, roomId })
-      }
-    }
-    document.addEventListener("visibilitychange", handleVisibilityChange)
-    return () => document.removeEventListener("visibilitychange", handleVisibilityChange)
-  }, [chatId, roomId])
+    const formatTime = (date) => {
+        if (!date) return "";
+        return new Date(date).toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+        });
+    };
 
-  // Presence: ask for the peer's live status the moment the chat opens
-  // (covers the case where they came online after our sessionStorage copy
-  // of peerUser was last saved), then stay in sync via broadcast events.
-  useEffect(() => {
-    if (!peerUser?._id) return
+    const formatDateLabel = (dateStr) => {
+        const msgDate = new Date(dateStr);
+        const today = new Date();
+        const yesterday = new Date();
+        yesterday.setDate(today.getDate() - 1);
 
-    const handleUserStatus = ({ userId, status, lastSeen }) => {
-      if (String(userId) !== String(peerUser._id)) return
-      setPeerStatus({
-        isOnline: status === "online",
-        lastSeen: lastSeen ?? null,
-      })
-    }
+        if (msgDate.toDateString() === today.toDateString()) return "Today";
+        if (msgDate.toDateString() === yesterday.toDateString()) return "Yesterday";
 
-    socket.on("user-status", handleUserStatus)
-    socket.emit("get-status", { userId: peerUser._id })
+        return msgDate.toLocaleDateString("en-GB", {
+            day: "2-digit",
+            month: "short",
+            year: "numeric",
+        });
+    };
 
-    return () => socket.off("user-status", handleUserStatus)
-  }, [peerUser?._id])
+    const formatLastSeen = (date) => {
+        if (!date) return "Offline";
+        const diffMs = Date.now() - new Date(date).getTime();
+        const diffMins = Math.floor(diffMs / 60000);
 
-  // Typing indicator: listen for the peer's typing/stop-typing events for
-  // this specific room only.
-  useEffect(() => {
-    if (!roomId || !peerUser?._id) return
+        if (diffMins < 1) return "Last seen just now";
+        if (diffMins < 60) return `Last seen ${diffMins}m ago`;
+        return `Last seen ${formatTime(date)}`;
+    };
 
-    const handleUserTyping = ({ userId, roomId: incomingRoomId }) => {
-      if (incomingRoomId !== roomId || String(userId) !== String(peerUser._id)) return
-      setIsPeerTyping(true)
-    }
+    const scrollToBottom = useCallback((behavior = "smooth") => {
+        chatEndRef.current?.scrollIntoView({ behavior, block: "end" });
+        setNewMsgIndicator(false);
+        isNearBottomRef.current = true;
+    }, []);
 
-    const handleUserStopTyping = ({ userId, roomId: incomingRoomId }) => {
-      if (incomingRoomId !== roomId || String(userId) !== String(peerUser._id)) return
-      setIsPeerTyping(false)
-    }
+    const handleScroll = () => {
+        const el = scrollContainerRef.current;
+        if (!el) return;
+        const distanceFromBottom =
+            el.scrollHeight - el.scrollTop - el.clientHeight;
+        const nearBottom = distanceFromBottom < 120;
+        isNearBottomRef.current = nearBottom;
+        if (nearBottom) setNewMsgIndicator(false);
+    };
 
-    socket.on("user-typing", handleUserTyping)
-    socket.on("user-stop-typing", handleUserStopTyping)
+    // Sync chatId/roomId and clear unread count only when switching chatId
+    useEffect(() => {
+        if (!chatId) return;
+        dispatch(getChatId(chatId));
+        dispatch(getRoomId(chatId));
+        dispatch(clearConnectionUnread(chatId));
+        sessionStorage.setItem("chatId", chatId);
+        sessionStorage.setItem("roomId", chatId);
+    }, [chatId, dispatch]);
 
-    return () => {
-      socket.off("user-typing", handleUserTyping)
-      socket.off("user-stop-typing", handleUserStopTyping)
-    }
-  }, [roomId, peerUser?._id])
+    // Sync peer user details when matched connection resolves or updates
+    const matchedPeerId = matchedConnection?.user?._id || null;
+    const matchedSavedAs = matchedConnection?.savedAs || "";
+    useEffect(() => {
+        if (!matchedConnection) return;
+        dispatch(getPeerUser(matchedConnection.user));
+        dispatch(getSavedAs(matchedSavedAs));
+        sessionStorage.setItem("peerUser", JSON.stringify(matchedConnection.user));
+        sessionStorage.setItem("savedAs", matchedSavedAs);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [chatId, matchedPeerId, matchedSavedAs, dispatch]);
 
-  useEffect(() => {
-    if (!chatId || !roomId || !currentUser) return
+    // Sync peerStatus from matchedConnection whenever connections update
+    useEffect(() => {
+        if (!peerUser?._id) return;
+        setPeerStatus({
+            isOnline: peerUser.status === "online",
+            lastSeen: peerUser.lastSeen ?? null,
+        });
+    }, [peerUser?._id, peerUser?.status, peerUser?.lastSeen]);
 
-    const handleNewMsg = (newMsg) => {
-      try {
-        setAllChat((prev) => {
-          // Guard against duplicate delivery of the same message
-          if (prev.some((msg) => msg._id === newMsg._id)) return prev
-          return [...prev, newMsg]
-        })
+    // Reset per-chat local UI state when switching conversations
+    useEffect(() => {
+        setAllChat([]);
+        setEditingId(null);
+        setEditText("");
+        setIsPeerTyping(false);
+        setErrorBanner("");
+        setNewMsgIndicator(false);
+        setIsEditingHeaderNick(false);
+        isNearBottomRef.current = true;
+    }, [chatId]);
 
-        const isFromMe = String(newMsg.senderId) === String(currentUser._id)
+    const fetchInitialMessages = useCallback(async () => {
+        if (!chatId) return;
+        setIsLoading(true);
+        setErrorBanner("");
 
-        // If the chat is open and visible right now, the incoming message
-        // is effectively seen immediately — no separate "delivered" state.
-        if (!isFromMe && isTabVisibleRef.current) {
-          socket.emit("mark-seen", { chatId, roomId })
+        try {
+            const res = await axios.post(
+                `${Base_URL}/msg/getMsg/${chatId}?limit=${PAGE_LIMIT}`,
+                {},
+                { withCredentials: true }
+            );
+            const list = res.data?.data || [];
+            setAllChat(list);
+            setHasMoreOlder(list.length === PAGE_LIMIT);
+            requestAnimationFrame(() => scrollToBottom("auto"));
+        } catch (error) {
+            if (error.response?.status === 401) {
+                navigate("/");
+                return;
+            }
+            setErrorBanner(
+                error.response?.data?.message || "Failed to load conversation history."
+            );
+        } finally {
+            setIsLoading(false);
         }
-      } catch (error) {
-        console.error("Error handling new message:", error)
-      }
-    }
+    }, [chatId, navigate, scrollToBottom]);
 
-    const handleDeleteMsg = (deletedMsgId) => {
-      setAllChat((prev) => prev.filter((msg) => msg._id !== deletedMsgId))
-      // If the message being edited was just deleted, close the editor
-      // instead of leaving it open against a message that no longer exists.
-      setEditingId((prevId) => (prevId === deletedMsgId ? null : prevId))
-    }
+    const loadOlderMessages = async () => {
+        if (loadingOlder || !hasMoreOlder || allChat.length === 0) return;
+        const oldest = allChat[0];
+        const container = scrollContainerRef.current;
+        const prevScrollHeight = container?.scrollHeight || 0;
 
-    const handleUpdateMsg = ({ editMessage, msgID }) => {
-      setAllChat((prev) =>
-        prev.map((msg) => (msg._id === msgID ? editMessage : msg))
-      )
-      setEditingId(null)
-      setEditText("")
-    }
+        setLoadingOlder(true);
+        try {
+            const res = await axios.post(
+                `${Base_URL}/msg/getMsg/${chatId}?limit=${PAGE_LIMIT}&before=${encodeURIComponent(
+                    oldest.createdAt
+                )}`,
+                {},
+                { withCredentials: true }
+            );
+            const older = res.data?.data || [];
+            setHasMoreOlder(older.length === PAGE_LIMIT);
 
-    const handleMessageStatus = ({ messageId, status }) => {
-      setAllChat((prev) =>
-        prev.map((msg) =>
-          String(msg._id) === String(messageId) ? { ...msg, status } : msg
-        )
-      )
-    }
+            if (older.length > 0) {
+                setAllChat((prev) => {
+                    const existingIds = new Set(prev.map((m) => String(m._id)));
+                    const uniqueOlder = older.filter(
+                        (m) => !existingIds.has(String(m._id))
+                    );
+                    return [...uniqueOlder, ...prev];
+                });
 
-    const handleBulkMessageStatus = ({ messageIds, status }) => {
-      const idSet = new Set(messageIds.map(String))
-      setAllChat((prev) =>
-        prev.map((msg) => (idSet.has(String(msg._id)) ? { ...msg, status } : msg))
-      )
-    }
+                requestAnimationFrame(() => {
+                    if (container) {
+                        const newScrollHeight = container.scrollHeight;
+                        container.scrollTop = newScrollHeight - prevScrollHeight;
+                    }
+                });
+            }
+        } catch (error) {
+            setErrorBanner(
+                error.response?.data?.message || "Failed to load older messages."
+            );
+        } finally {
+            setLoadingOlder(false);
+        }
+    };
 
-    // Register listeners first, then join the room, so no event can be
-    // missed in the gap between joining and attaching handlers.
-    socket.on("new-message", handleNewMsg)
-    socket.on("deleted-msgId", handleDeleteMsg)
-    socket.on("updated-msg", handleUpdateMsg)
-    socket.on("message-status", handleMessageStatus)
-    socket.on("message-status-bulk", handleBulkMessageStatus)
+    // Redirect back if chatId is missing
+    useEffect(() => {
+        if (!chatId) {
+            navigate("/allcontacts");
+        }
+    }, [chatId, navigate]);
 
-    socket.emit("join-room", roomId)
-    socket.emit("mark-seen", { chatId, roomId })
+    // Track tab visibility so messages are marked seen only when actively viewed
+    useEffect(() => {
+        const handleVisibilityChange = () => {
+            const visible = document.visibilityState === "visible";
+            isTabVisibleRef.current = visible;
+            if (visible && chatId && roomId && socket.connected) {
+                socket.emit("mark-seen", { chatId, roomId });
+                dispatch(clearConnectionUnread(chatId));
+            }
+        };
+        document.addEventListener("visibilitychange", handleVisibilityChange);
+        return () =>
+            document.removeEventListener("visibilitychange", handleVisibilityChange);
+    }, [chatId, roomId, dispatch]);
 
-    handelAllChat()
+    // Request live peer status when opening chat
+    useEffect(() => {
+        if (!peerUser?._id) return;
+        connectSocket();
 
-    return () => {
-      socket.emit("leave-room", roomId)
+        const handleUserStatus = ({ userId, status, lastSeen }) => {
+            if (String(userId) !== String(peerUser._id)) return;
+            setPeerStatus({
+                isOnline: status === "online",
+                lastSeen: lastSeen ?? null,
+            });
+        };
 
-      socket.off("new-message", handleNewMsg)
-      socket.off("deleted-msgId", handleDeleteMsg)
-      socket.off("updated-msg", handleUpdateMsg)
-      socket.off("message-status", handleMessageStatus)
-      socket.off("message-status-bulk", handleBulkMessageStatus)
-    }
-  }, [chatId, roomId, currentUser, handelAllChat])
+        socket.on("user-status", handleUserStatus);
+        socket.emit("get-status", { userId: peerUser._id });
 
-  // Keep the latest message in view as new ones arrive.
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" })
-  }, [allChat.length])
+        return () => socket.off("user-status", handleUserStatus);
+    }, [peerUser?._id]);
 
-  const handelDelete = useCallback(
-    (msgId) => {
-      if (!msgId || !roomId) return
-      socket.emit("delete-message", { msgId, roomId })
-    },
-    [roomId]
-  )
+    // Typing indicator listeners scoped to this chat room
+    useEffect(() => {
+        if (!roomId || !peerUser?._id) return;
 
-  const handelUpdateClick = useCallback((chat) => {
-    setEditingId(chat._id)
-    setEditText(chat.message)
-  }, [])
+        const handleUserTyping = ({ userId, roomId: incomingRoomId }) => {
+            if (
+                String(incomingRoomId) !== String(roomId) ||
+                String(userId) !== String(peerUser._id)
+            )
+                return;
+            setIsPeerTyping(true);
+        };
 
-  const handelCancel = useCallback(() => {
-    setEditingId(null)
-    setEditText("")
-  }, [])
+        const handleUserStopTyping = ({ userId, roomId: incomingRoomId }) => {
+            if (
+                String(incomingRoomId) !== String(roomId) ||
+                String(userId) !== String(peerUser._id)
+            )
+                return;
+            setIsPeerTyping(false);
+        };
 
-  const handelUpdateSubmit = useCallback(() => {
-    const trimmed = editText.trim()
-    if (!trimmed || !editingId || !roomId) return
+        socket.on("user-typing", handleUserTyping);
+        socket.on("user-stop-typing", handleUserStopTyping);
 
-    const originalMsg = allChat.find((msg) => msg._id === editingId)
-    // Skip the round trip entirely if nothing actually changed.
-    if (originalMsg && originalMsg.message === trimmed) {
-      handelCancel()
-      return
-    }
+        return () => {
+            socket.off("user-typing", handleUserTyping);
+            socket.off("user-stop-typing", handleUserStopTyping);
+        };
+    }, [roomId, peerUser?._id]);
 
-    socket.emit("edit-msg", { editingId, editText: trimmed, roomId })
-  }, [editText, editingId, roomId, allChat, handelCancel])
+    // Main room + message lifecycle listeners
+    useEffect(() => {
+        if (!chatId || !roomId) return;
+        connectSocket();
 
-  const handleEditKeyDown = (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault()
-      handelUpdateSubmit()
-    } else if (e.key === "Escape") {
-      handelCancel()
-    }
-  }
+        const handleNewMsg = (newMsg) => {
+            if (!newMsg || String(newMsg.chatId) !== String(chatId)) return;
 
-  // Precompute "show date separator" per message once per render instead of
-  // re-deriving isMe/date comparisons inline in the middle of JSX.
-  const chatWithMeta = useMemo(() => {
-    return allChat.map((chat, index) => {
-      const currentDate = new Date(chat.createdAt).toDateString()
-      const prevDate =
-        index > 0 ? new Date(allChat[index - 1].createdAt).toDateString() : null
+            setAllChat((prev) => {
+                if (prev.some((msg) => String(msg._id) === String(newMsg._id))) {
+                    return prev;
+                }
+                return [...prev, newMsg];
+            });
 
-      return {
-        ...chat,
-        isMe: String(chat.senderId) === String(currentUser?._id),
-        showDateSeparator: currentDate !== prevDate,
-      }
-    })
-  }, [allChat, currentUser])
+            const isFromMe =
+                currentUser?._id &&
+                String(newMsg.senderId) === String(currentUser._id);
 
-  if (!chatId || !currentUser) return null
+            if (!isFromMe && isTabVisibleRef.current) {
+                socket.emit("mark-seen", { chatId, roomId });
+                dispatch(clearConnectionUnread(chatId));
+            }
 
-  return (
-    <div className="fixed inset-0 flex flex-col bg-[#170f28] overflow-hidden">
+            if (isFromMe || isNearBottomRef.current) {
+                requestAnimationFrame(() => scrollToBottom("smooth"));
+            } else {
+                setNewMsgIndicator(true);
+            }
+        };
 
-      {/* ===== AMBIENT VIOLET GLOW ===== */}
-      <div className="pointer-events-none absolute inset-0">
-        <div className="absolute top-0 left-1/2 -translate-x-1/2 w-150 h-150 bg-purple-600/30 rounded-full blur-[120px]" />
-        <div className="absolute bottom-0 right-0 w-100 h-100 bg-violet-500/20 rounded-full blur-[100px]" />
-      </div>
+        const handleDeleteMsg = (deletedMsgId) => {
+            setAllChat((prev) =>
+                prev.filter((msg) => String(msg._id) !== String(deletedMsgId))
+            );
+            setEditingId((prevId) =>
+                String(prevId) === String(deletedMsgId) ? null : prevId
+            );
+        };
 
-      {/* ================= HEADER ================= */}
-      <div className="relative z-10 w-full bg-[#241a3d]/95 backdrop-blur border-b border-purple-400/20 px-3 md:px-5 py-3 flex items-center gap-2.5 md:gap-3 shrink-0 shadow-lg shadow-purple-950/30">
+        const handleUpdateMsg = ({ editMessage, msgID }) => {
+            if (!editMessage) return;
+            setAllChat((prev) =>
+                prev.map((msg) =>
+                    String(msg._id) === String(msgID) ? editMessage : msg
+                )
+            );
+            setEditingId(null);
+            setEditText("");
+        };
 
-        <button
-          onClick={() => navigate("/allcontacts")}
-          className="-ml-1 p-1.5 rounded-full hover:bg-white/10 active:bg-white/15 text-gray-200 transition-colors shrink-0"
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
-          </svg>
-        </button>
+        const handleBulkMessageStatus = ({
+            chatId: eventChatId,
+            messageIds,
+            status,
+        }) => {
+            if (eventChatId && String(eventChatId) !== String(chatId)) return;
+            if (!Array.isArray(messageIds)) return;
 
-        {peerUser?.avatar
-          ?
-          <img
-            src={peerUser?.avatar}
-            alt={memberName || "User avatar"}
-            className="w-9 h-9 md:w-11 md:h-11 rounded-full object-cover ring-2 ring-purple-400/40 shrink-0"
-          />
-          :
-          <div className="w-9 h-9 md:w-11 md:h-11 rounded-full bg-linear-to-br from-purple-500 to-fuchsia-500 flex items-center justify-center font-bold text-white text-sm ring-2 ring-purple-400/40 shrink-0">
-            {memberName?.charAt(0)?.toUpperCase() || "?"}
-          </div>
+            const rank = { sent: 0, delivered: 1, seen: 2 };
+            const idSet = new Set(messageIds.map(String));
+
+            setAllChat((prev) =>
+                prev.map((msg) => {
+                    if (!idSet.has(String(msg._id))) return msg;
+                    const currentRank = rank[msg.status] ?? 0;
+                    const nextRank = rank[status] ?? 0;
+                    return nextRank > currentRank ? { ...msg, status } : msg;
+                })
+            );
+        };
+
+        const handleSocketError = (msg) => {
+            if (typeof msg === "string" && msg) {
+                setErrorBanner(msg);
+            }
+        };
+
+        socket.on("new-message", handleNewMsg);
+        socket.on("deleted-msgId", handleDeleteMsg);
+        socket.on("updated-msg", handleUpdateMsg);
+        socket.on("message-status-bulk", handleBulkMessageStatus);
+        socket.on("error", handleSocketError);
+
+        socket.emit("join-room", roomId);
+        if (isTabVisibleRef.current) {
+            socket.emit("mark-seen", { chatId, roomId });
+            dispatch(clearConnectionUnread(chatId));
         }
 
-        <div className="min-w-0 flex-1">
-          <h2 className="text-sm md:text-[15px] font-semibold text-white tracking-wide truncate leading-tight">
-            {memberName}
-          </h2>
-          <p className={`text-[11px] md:text-xs truncate flex items-center gap-1.5 ${isPeerTyping || peerStatus.isOnline ? "text-emerald-400" : "text-purple-300/50"}`}>
-            <span className={`w-1.5 h-1.5 rounded-full inline-block shrink-0 ${isPeerTyping || peerStatus.isOnline ? "bg-emerald-400" : "bg-purple-300/40"}`} />
-            {isPeerTyping ? "typing..." : peerStatus.isOnline ? "Online" : formatLastSeen(peerStatus.lastSeen)}
-          </p>
-        </div>
+        fetchInitialMessages();
 
-        <button className="p-2 rounded-full hover:bg-white/10 active:bg-white/15 text-gray-200 transition-colors shrink-0">
-          <svg xmlns="http://www.w3.org/2000/svg" className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M12 6v.01M12 12v.01M12 18v.01" />
-          </svg>
-        </button>
-      </div>
+        return () => {
+            socket.emit("leave-room", roomId);
+            socket.off("new-message", handleNewMsg);
+            socket.off("deleted-msgId", handleDeleteMsg);
+            socket.off("updated-msg", handleUpdateMsg);
+            socket.off("message-status-bulk", handleBulkMessageStatus);
+            socket.off("error", handleSocketError);
+        };
+    }, [chatId, roomId, currentUser?._id, fetchInitialMessages, dispatch, scrollToBottom]);
 
-      {/* ================= CHAT AREA ================= */}
-      <div className="relative z-10 flex-1 w-full overflow-y-auto px-3 md:px-8 py-3 md:py-4 space-y-1.5">
-        {!isLoading && chatWithMeta.length === 0 && (
-          <div className="h-full w-full flex items-center justify-center px-6 text-center">
-            <p className="text-purple-200/50 text-sm">No messages yet — say hello 👋</p>
-          </div>
-        )}
+    const handleConfirmDelete = useCallback(() => {
+        if (!deleteTargetId || !roomId) return;
+        setIsDeleting(true);
 
-        {chatWithMeta.map((chat) => {
-          const { isMe, showDateSeparator } = chat
-          const isEditingThis = editingId === chat._id
+        socket.emit(
+            "delete-message",
+            { msgId: deleteTargetId, roomId },
+            (ack) => {
+                setIsDeleting(false);
+                setDeleteTargetId(null);
+                if (ack && !ack.ok) {
+                    setErrorBanner(ack.error || "Failed to delete message.");
+                }
+            }
+        );
+    }, [deleteTargetId, roomId]);
 
-          return (
-            <React.Fragment key={chat._id}>
+    const handleCopyText = useCallback(async (msg) => {
+        if (!msg?.message) return;
+        try {
+            await navigator.clipboard.writeText(msg.message);
+            setCopiedId(msg._id);
+            setTimeout(() => {
+                setCopiedId((curr) => (curr === msg._id ? null : curr));
+            }, 1500);
+        } catch {
+            setErrorBanner("Could not copy text to clipboard.");
+        }
+    }, []);
 
-              {showDateSeparator && (
-                <div className="w-full flex justify-center my-3 md:my-4 sticky top-1 z-1">
-                  <span className="px-3 py-1 rounded-full bg-[#2c2049]/90 backdrop-blur border border-purple-400/20 text-[10px] md:text-[11px] font-medium text-purple-200 shadow-sm uppercase tracking-wide">
-                    {formatDateLabel(chat.createdAt)}
-                  </span>
-                </div>
-              )}
+    const handleEditClick = useCallback((chat) => {
+        setEditingId(chat._id);
+        setEditText(chat.message || "");
+    }, []);
 
-              <div className={`w-full flex items-center gap-1.5 ${isMe ? "justify-end" : "justify-start"}`}>
+    const handleEditCancel = useCallback(() => {
+        setEditingId(null);
+        setEditText("");
+    }, []);
 
-                {isMe && !isEditingThis && (
-                  <div className="flex items-center gap-1 shrink-0 order-1">
+    const handleEditSubmit = useCallback(() => {
+        const trimmed = editText.trim();
+        if (!trimmed || !editingId || !roomId) return;
+
+        const originalMsg = allChat.find((msg) => msg._id === editingId);
+        if (originalMsg && originalMsg.message === trimmed) {
+            handleEditCancel();
+            return;
+        }
+
+        socket.emit(
+            "edit-msg",
+            { editingId, editText: trimmed, roomId },
+            (ack) => {
+                if (ack && !ack.ok) {
+                    setErrorBanner(ack.error || "Failed to update message.");
+                }
+            }
+        );
+    }, [editText, editingId, roomId, allChat, handleEditCancel]);
+
+    const handleEditKeyDown = (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            handleEditSubmit();
+        } else if (e.key === "Escape") {
+            handleEditCancel();
+        }
+    };
+
+    const handleSaveHeaderNickname = async (e) => {
+        e.preventDefault();
+        const trimmed = headerNickDraft.trim();
+        if (trimmed.length > 50) {
+            setErrorBanner("Nickname must be 50 characters or fewer.");
+            return;
+        }
+        setSavingHeaderNick(true);
+        try {
+            const res = await axios.put(
+                `${Base_URL}/chat/nickname/${chatId}`,
+                { nickname: trimmed },
+                { withCredentials: true }
+            );
+            const data = res.data?.data;
+            dispatch(
+                updateConnectionNickname({
+                    chatId,
+                    savedAs: data?.savedAs || trimmed || actualPeerName,
+                    customNickname: data?.customNickname ?? trimmed,
+                })
+            );
+            setIsEditingHeaderNick(false);
+        } catch (err) {
+            setErrorBanner(
+                err.response?.data?.message || "Failed to update nickname."
+            );
+        } finally {
+            setSavingHeaderNick(false);
+        }
+    };
+
+    const chatWithMeta = useMemo(() => {
+        return allChat.map((chat, index) => {
+            const currentDate = new Date(chat.createdAt).toDateString();
+            const prevDate =
+                index > 0
+                    ? new Date(allChat[index - 1].createdAt).toDateString()
+                    : null;
+
+            return {
+                ...chat,
+                isMe:
+                    currentUser?._id &&
+                    String(chat.senderId) === String(currentUser._id),
+                showDateSeparator: currentDate !== prevDate,
+            };
+        });
+    }, [allChat, currentUser?._id]);
+
+    if (!chatId) return null;
+
+    return (
+        <div className="h-dvh w-full flex bg-white overflow-hidden">
+            {/* Desktop Split-View Sidebar */}
+            <Sidebar
+                activeChatId={chatId}
+                className="hidden md:flex w-88 lg:w-96 shrink-0"
+            />
+
+            {/* Main Chat Area */}
+            <div className="flex-1 flex flex-col min-w-0 h-full bg-slate-50 relative">
+                {/* Header */}
+                <header className="w-full bg-white border-b border-slate-200 px-3 md:px-5 py-3 flex items-center gap-3 shrink-0 z-10">
                     <button
-                      onClick={() => handelUpdateClick(chat)}
-                      aria-label="Edit message"
-                      className="p-1.5 rounded-full text-purple-300/70 hover:text-purple-200 hover:bg-white/10 active:bg-white/15 transition-colors"
+                        type="button"
+                        onClick={() => navigate("/allcontacts")}
+                        aria-label="Back to chats"
+                        className="md:hidden -ml-1 p-1.5 rounded-lg text-slate-600 hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
                     >
-                      <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                      </svg>
+                        <ArrowLeft className="w-5 h-5" />
                     </button>
 
-                    <button
-                      onClick={() => handelDelete(chat._id)}
-                      aria-label="Delete message"
-                      className="p-1.5 rounded-full text-purple-300/70 hover:text-red-400 hover:bg-white/10 active:bg-white/15 transition-colors"
-                    >
-                      <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6M9.5 4h5a1 1 0 011 1v2H8.5V5a1 1 0 011-1z" />
-                      </svg>
-                    </button>
-                  </div>
+                    <Avatar
+                        src={peerUser?.avatar}
+                        name={memberName}
+                        size="md"
+                        isOnline={peerStatus.isOnline}
+                        showStatus={true}
+                    />
+
+                    <div className="min-w-0 flex-1">
+                        {isEditingHeaderNick ? (
+                            <form
+                                onSubmit={handleSaveHeaderNickname}
+                                className="flex items-center gap-1.5 max-w-xs"
+                            >
+                                <input
+                                    type="text"
+                                    autoFocus
+                                    maxLength={50}
+                                    value={headerNickDraft}
+                                    onChange={(e) => setHeaderNickDraft(e.target.value)}
+                                    placeholder={actualPeerName || "Nickname"}
+                                    className="flex-1 min-w-0 px-2.5 py-1 text-sm rounded-lg border border-violet-400 bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-violet-500/20"
+                                />
+                                <button
+                                    type="submit"
+                                    disabled={savingHeaderNick}
+                                    className="p-1.5 rounded-lg bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-50 cursor-pointer"
+                                    title="Save nickname"
+                                >
+                                    <Check className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setIsEditingHeaderNick(false)}
+                                    className="p-1.5 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer"
+                                    title="Cancel"
+                                >
+                                    <X className="w-3.5 h-3.5" />
+                                </button>
+                            </form>
+                        ) : (
+                            <>
+                                <div className="flex items-center gap-1.5">
+                                    <h2 className="text-sm md:text-base font-semibold text-slate-900 truncate leading-tight">
+                                        {memberName}
+                                    </h2>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setHeaderNickDraft(
+                                                matchedConnection?.customNickname ||
+                                                    memberName
+                                            );
+                                            setIsEditingHeaderNick(true);
+                                        }}
+                                        title="Edit contact nickname"
+                                        aria-label="Edit contact nickname"
+                                        className="p-1 rounded-md text-slate-400 hover:text-violet-600 hover:bg-violet-50 transition-colors cursor-pointer shrink-0"
+                                    >
+                                        <Pencil className="w-3.5 h-3.5" />
+                                    </button>
+                                </div>
+
+                                <p
+                                    className={`text-xs truncate flex items-center gap-1.5 mt-0.5 ${
+                                        isPeerTyping
+                                            ? "text-violet-600 font-medium"
+                                            : peerStatus.isOnline
+                                            ? "text-emerald-600 font-medium"
+                                            : "text-slate-500"
+                                    }`}
+                                >
+                                    {isPeerTyping
+                                        ? "typing..."
+                                        : peerStatus.isOnline
+                                        ? "Online"
+                                        : formatLastSeen(peerStatus.lastSeen)}
+                                    {actualPeerName &&
+                                        memberName.toLowerCase() !==
+                                            actualPeerName.toLowerCase() && (
+                                            <span className="text-slate-400 font-normal">
+                                                · {actualPeerName}
+                                            </span>
+                                        )}
+                                </p>
+                            </>
+                        )}
+                    </div>
+                </header>
+
+                {/* Error Banner */}
+                {errorBanner && (
+                    <div className="mx-4 mt-2.5 px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs flex items-center justify-between gap-2 shrink-0">
+                        <span className="flex items-center gap-1.5">
+                            <AlertCircle className="w-4 h-4 shrink-0" />
+                            {errorBanner}
+                        </span>
+                        <button
+                            type="button"
+                            onClick={() => setErrorBanner("")}
+                            className="p-0.5 rounded hover:bg-red-100 cursor-pointer"
+                        >
+                            <X className="w-3.5 h-3.5" />
+                        </button>
+                    </div>
                 )}
 
+                {/* Messages Scroll Area */}
                 <div
-                  className={`
-                    group relative max-w-[88%] sm:max-w-[75%] md:max-w-[55%] px-3.5 py-2.5 shadow-md order-2
-                    ${isMe
-                      ? "bg-linear-to-br from-purple-500 to-fuchsia-500 text-white rounded-2xl rounded-br-md"
-                      : "bg-[#2c2049] border border-purple-400/20 text-gray-100 rounded-2xl rounded-bl-md"
-                    }
-                  `}
+                    ref={scrollContainerRef}
+                    onScroll={handleScroll}
+                    className="flex-1 overflow-y-auto px-3 md:px-8 py-4 space-y-2"
                 >
-                  {isEditingThis ? (
-                    <div className="space-y-2 min-w-45">
-                      <input
-                        type="text"
-                        autoFocus
-                        value={editText}
-                        onChange={(e) => setEditText(e.target.value)}
-                        onKeyDown={handleEditKeyDown}
-                        className="w-full px-3 py-2 rounded-lg bg-black/25 border border-purple-300/30 text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-purple-300 text-base md:text-sm"
-                      />
-
-                      <div className="flex gap-2 justify-end">
-                        <button
-                          onClick={handelUpdateSubmit}
-                          disabled={!editText.trim()}
-                          className="text-xs px-3 py-1.5 rounded-full bg-white text-purple-700 font-semibold hover:bg-purple-50 active:bg-purple-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          Save
-                        </button>
-
-                        <button
-                          onClick={handelCancel}
-                          className="text-xs px-3 py-1.5 rounded-full bg-black/25 hover:bg-black/35 active:bg-black/45 text-white font-medium transition-colors"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <p className="text-[15px] leading-relaxed wrap-break-words">
-                        {chat.message}
-                      </p>
-
-                      <div className={`flex justify-end items-center gap-1.5 mt-1 text-[10.5px] ${isMe ? "text-purple-100/80" : "text-purple-300/60"}`}>
-                        <span>{formatTime(chat.createdAt)}</span>
-
-                        {isMe && chat.status && (
-                          <span className="flex items-center gap-0.5">
-                            {chat.status === "seen" ? (
-                              <>
-                                <svg xmlns="http://www.w3.org/2000/svg" className="w-3.5 h-3.5 text-emerald-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.5}>
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M1 13l4 4L15 7" />
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M8 13l4 4L22 7" />
-                                </svg>
-                                <span className="text-emerald-300 font-medium">Seen</span>
-                              </>
-                            ) : (
-                              <>
-                                <svg xmlns="http://www.w3.org/2000/svg" className="w-3.5 h-3.5 text-purple-200/60" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.5}>
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                                </svg>
-                                <span className="text-purple-200/60 font-medium">Sent</span>
-                              </>
+                    {isLoading ? (
+                        <div className="h-full flex flex-col items-center justify-center gap-2 text-slate-400">
+                            <Loader2 className="w-6 h-6 animate-spin text-violet-600" />
+                            <p className="text-xs font-medium">Loading messages...</p>
+                        </div>
+                    ) : (
+                        <>
+                            {hasMoreOlder && (
+                                <div className="flex justify-center pb-2">
+                                    <button
+                                        type="button"
+                                        disabled={loadingOlder}
+                                        onClick={loadOlderMessages}
+                                        className="px-3.5 py-1.5 rounded-full bg-white border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-100 shadow-2xs transition-colors disabled:opacity-50 cursor-pointer"
+                                    >
+                                        {loadingOlder
+                                            ? "Loading older messages..."
+                                            : "Load older messages"}
+                                    </button>
+                                </div>
                             )}
-                          </span>
-                        )}
-                      </div>
-                    </>
-                  )}
+
+                            {chatWithMeta.length === 0 && (
+                                <div className="h-full flex flex-col items-center justify-center px-6 text-center py-12">
+                                    <div className="w-12 h-12 rounded-full bg-white border border-slate-200 flex items-center justify-center text-slate-400 mb-3 shadow-2xs">
+                                        <MessageSquare className="w-5 h-5" />
+                                    </div>
+                                    <p className="text-sm font-semibold text-slate-700">
+                                        No messages yet
+                                    </p>
+                                    <p className="text-xs text-slate-500 mt-1">
+                                        Say hello to start your conversation with{" "}
+                                        {memberName}.
+                                    </p>
+                                </div>
+                            )}
+
+                            {chatWithMeta.map((chat) => {
+                                const { isMe, showDateSeparator } = chat;
+                                const isEditingThis = editingId === chat._id;
+                                const isImage =
+                                    chat.attachment?.url &&
+                                    chat.attachment?.fileType === "image";
+                                const isFile =
+                                    chat.attachment?.url &&
+                                    chat.attachment?.fileType !== "image";
+
+                                return (
+                                    <React.Fragment key={chat._id}>
+                                        {showDateSeparator && (
+                                            <div className="w-full flex justify-center my-3 sticky top-1 z-10 pointer-events-none">
+                                                <span className="px-3 py-1 rounded-full bg-white/95 border border-slate-200 text-[11px] font-medium text-slate-500 shadow-2xs">
+                                                    {formatDateLabel(chat.createdAt)}
+                                                </span>
+                                            </div>
+                                        )}
+
+                                        <div
+                                            className={`group/row w-full flex items-end gap-1.5 ${
+                                                isMe ? "justify-end" : "justify-start"
+                                            }`}
+                                        >
+                                            {/* Actions for own messages (left of bubble) */}
+                                            {isMe && !isEditingThis && (
+                                                <div className="flex items-center gap-0.5 opacity-100 md:opacity-0 md:group-hover/row:opacity-100 transition-opacity shrink-0 mb-1">
+                                                    {chat.message && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleCopyText(chat)}
+                                                            title="Copy message"
+                                                            aria-label="Copy message"
+                                                            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors cursor-pointer"
+                                                        >
+                                                            {copiedId === chat._id ? (
+                                                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                                            ) : (
+                                                                <Copy className="w-3.5 h-3.5" />
+                                                            )}
+                                                        </button>
+                                                    )}
+
+                                                    {chat.message && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleEditClick(chat)}
+                                                            title="Edit message"
+                                                            aria-label="Edit message"
+                                                            className="p-1.5 rounded-lg text-slate-400 hover:text-violet-600 hover:bg-violet-50 transition-colors cursor-pointer"
+                                                        >
+                                                            <Pencil className="w-3.5 h-3.5" />
+                                                        </button>
+                                                    )}
+
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setDeleteTargetId(chat._id)}
+                                                        title="Delete message"
+                                                        aria-label="Delete message"
+                                                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                                                    >
+                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                    </button>
+                                                </div>
+                                            )}
+
+                                            {/* Message Bubble */}
+                                            <div
+                                                className={`relative max-w-[85%] sm:max-w-[72%] md:max-w-[58%] px-3.5 py-2.5 ${
+                                                    isMe
+                                                        ? "bg-violet-50 border border-violet-100 text-slate-900 rounded-2xl rounded-br-sm"
+                                                        : "bg-white border border-slate-200/90 text-slate-800 rounded-2xl rounded-bl-sm shadow-2xs"
+                                                }`}
+                                            >
+                                                {isEditingThis ? (
+                                                    <div className="space-y-2 min-w-52">
+                                                        <div className="flex items-center gap-1.5 text-[11px] font-medium text-violet-700">
+                                                            <Pencil className="w-3 h-3" />
+                                                            <span>Editing message</span>
+                                                        </div>
+                                                        <input
+                                                            type="text"
+                                                            autoFocus
+                                                            value={editText}
+                                                            onChange={(e) =>
+                                                                setEditText(e.target.value)
+                                                            }
+                                                            onKeyDown={handleEditKeyDown}
+                                                            className="w-full px-3 py-1.5 rounded-lg bg-white border border-violet-300 text-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500/20"
+                                                        />
+                                                        <div className="flex gap-1.5 justify-end">
+                                                            <button
+                                                                type="button"
+                                                                onClick={handleEditCancel}
+                                                                className="text-xs px-3 py-1 rounded-md bg-slate-100 text-slate-600 hover:bg-slate-200 font-medium cursor-pointer"
+                                                            >
+                                                                Cancel
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={handleEditSubmit}
+                                                                disabled={!editText.trim()}
+                                                                className="text-xs px-3 py-1 rounded-md bg-violet-600 text-white font-semibold hover:bg-violet-700 disabled:opacity-50 cursor-pointer"
+                                                            >
+                                                                Save
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                ) : (
+                                                    <>
+                                                        {isImage && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    setLightboxUrl(
+                                                                        chat.attachment.url
+                                                                    )
+                                                                }
+                                                                className="block mb-1.5 rounded-xl overflow-hidden border border-slate-200/80 cursor-zoom-in"
+                                                            >
+                                                                <img
+                                                                    src={chat.attachment.url}
+                                                                    alt={
+                                                                        chat.attachment
+                                                                            .fileName ||
+                                                                        "Attachment"
+                                                                    }
+                                                                    className="max-w-65 max-h-65 object-cover"
+                                                                />
+                                                            </button>
+                                                        )}
+
+                                                        {isFile && (
+                                                            <a
+                                                                href={chat.attachment.url}
+                                                                target="_blank"
+                                                                rel="noopener noreferrer"
+                                                                className="flex items-center gap-2.5 p-2.5 mb-1.5 rounded-xl bg-white/80 border border-slate-200 hover:bg-white transition-colors"
+                                                            >
+                                                                <div className="w-9 h-9 rounded-lg bg-violet-50 border border-violet-100 text-violet-600 flex items-center justify-center shrink-0">
+                                                                    <FileText className="w-4 h-4" />
+                                                                </div>
+                                                                <div className="min-w-0 flex-1">
+                                                                    <p className="text-xs font-medium text-slate-800 truncate">
+                                                                        {chat.attachment
+                                                                            .fileName ||
+                                                                            "Document"}
+                                                                    </p>
+                                                                    <p className="text-[11px] text-slate-500">
+                                                                        {formatFileSize(
+                                                                            chat.attachment.size
+                                                                        )}
+                                                                    </p>
+                                                                </div>
+                                                                <Download className="w-4 h-4 text-slate-400 shrink-0" />
+                                                            </a>
+                                                        )}
+
+                                                        {chat.message && (
+                                                            <p className="text-[14.5px] leading-relaxed whitespace-pre-wrap break-words">
+                                                                {chat.message}
+                                                            </p>
+                                                        )}
+
+                                                        <div className="flex justify-end items-center gap-1.5 mt-1 text-[11px] text-slate-400">
+                                                            {chat.isEdited && (
+                                                                <span className="italic">
+                                                                    edited
+                                                                </span>
+                                                            )}
+                                                            <span>
+                                                                {formatTime(chat.createdAt)}
+                                                            </span>
+
+                                                            {isMe && chat.status && (
+                                                                <span
+                                                                    title={
+                                                                        chat.status === "seen"
+                                                                            ? "Seen"
+                                                                            : chat.status ===
+                                                                              "delivered"
+                                                                            ? "Delivered"
+                                                                            : "Sent"
+                                                                    }
+                                                                    className="inline-flex items-center"
+                                                                >
+                                                                    {chat.status === "seen" ? (
+                                                                        <CheckCheck className="w-3.5 h-3.5 text-blue-600" />
+                                                                    ) : chat.status ===
+                                                                      "delivered" ? (
+                                                                        <CheckCheck className="w-3.5 h-3.5 text-slate-400" />
+                                                                    ) : (
+                                                                        <Check className="w-3.5 h-3.5 text-slate-400" />
+                                                                    )}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                    </>
+                                                )}
+                                            </div>
+
+                                            {/* Copy action for received messages (right of bubble) */}
+                                            {!isMe && chat.message && (
+                                                <div className="flex items-center opacity-100 md:opacity-0 md:group-hover/row:opacity-100 transition-opacity shrink-0 mb-1">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleCopyText(chat)}
+                                                        title="Copy message"
+                                                        aria-label="Copy message"
+                                                        className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors cursor-pointer"
+                                                    >
+                                                        {copiedId === chat._id ? (
+                                                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                                        ) : (
+                                                            <Copy className="w-3.5 h-3.5" />
+                                                        )}
+                                                    </button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    </React.Fragment>
+                                );
+                            })}
+                        </>
+                    )}
+
+                    <div ref={chatEndRef} />
                 </div>
 
-              </div>
+                {/* Floating New Message Indicator when scrolled up */}
+                {newMsgIndicator && (
+                    <button
+                        type="button"
+                        onClick={() => scrollToBottom("smooth")}
+                        className="absolute bottom-20 right-6 z-20 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-violet-600 text-white text-xs font-semibold shadow-lg hover:bg-violet-700 transition-all cursor-pointer"
+                    >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                        <span>New messages</span>
+                    </button>
+                )}
 
-            </React.Fragment>
-          )
-        })}
+                {/* Input Bar */}
+                <div className="w-full bg-white border-t border-slate-200 px-3 md:px-5 py-2.5 md:py-3 shrink-0">
+                    <SendMsg roomId={roomId} chatId={chatId} />
+                </div>
+            </div>
 
-        <div ref={chatEndRef} />
-      </div>
+            {/* Delete Confirmation Modal */}
+            <ConfirmModal
+                isOpen={Boolean(deleteTargetId)}
+                title="Delete message?"
+                message="This message will be permanently removed for both participants."
+                confirmText="Delete"
+                cancelText="Cancel"
+                variant="danger"
+                isLoading={isDeleting}
+                onConfirm={handleConfirmDelete}
+                onCancel={() => !isDeleting && setDeleteTargetId(null)}
+            />
 
-      {/* ================= INPUT BAR ================= */}
-      <div className="relative z-10 w-full bg-[#241a3d]/95 backdrop-blur px-2 md:px-4 py-2.5 md:py-3 border-t border-purple-400/20 shrink-0">
-        <SendMsg
-          roomId={roomId}
-          chatId={chatId}
-        />
-      </div>
-
-    </div>
-  )
+            {/* Image Lightbox Modal */}
+            {lightboxUrl && (
+                <div
+                    className="fixed inset-0 z-50 bg-slate-900/80 backdrop-blur-xs flex items-center justify-center p-4"
+                    onClick={() => setLightboxUrl(null)}
+                >
+                    <button
+                        type="button"
+                        onClick={() => setLightboxUrl(null)}
+                        aria-label="Close image preview"
+                        className="absolute top-4 right-4 p-2 rounded-full bg-white/10 text-white hover:bg-white/20 transition-colors cursor-pointer"
+                    >
+                        <X className="w-6 h-6" />
+                    </button>
+                    <img
+                        src={lightboxUrl}
+                        alt="Full view"
+                        onClick={(e) => e.stopPropagation()}
+                        className="max-w-full max-h-[88vh] rounded-xl shadow-2xl object-contain"
+                    />
+                </div>
+            )}
+        </div>
+    );
 }
 
-export default Chat
+export default Chat;

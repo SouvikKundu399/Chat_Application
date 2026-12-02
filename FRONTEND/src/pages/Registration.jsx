@@ -1,302 +1,278 @@
-import React, { useState, useRef } from 'react'
-import { nanoid } from 'nanoid'
-import axios from 'axios'
-import { useNavigate } from 'react-router-dom'
-import { login } from '../redux/auth/authSlice'
-import { useDispatch } from "react-redux"
-import { socket } from '../socket'
+import React, { useState, useRef, useId, useEffect } from "react";
+import axios from "axios";
+import { useNavigate } from "react-router-dom";
+import { useDispatch } from "react-redux";
+import { Camera, User, Loader2, AlertCircle, MessageCircle } from "lucide-react";
+import { login } from "../redux/auth/authSlice";
+import { connectSocket } from "../socket";
+import { Base_URL } from "../config";
+
+const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 function Registration() {
-  const navigate = useNavigate()
-  const dispatch = useDispatch()
-  const Base_URL = import.meta.env.VITE_BACKEND_URL
-  const fileInputRef = useRef(null)
+    const navigate = useNavigate();
+    const dispatch = useDispatch();
+    const fileInputRef = useRef(null);
 
-  const [formData, setFormData] = useState({
-    fullName: '',
-    userName: '',
-    email: '',
-    phone: '',
-    description: '',
-    avatar: null
-  })
+    const [formData, setFormData] = useState({
+        fullName: "",
+        email: "",
+        phone: "",
+        avatar: null,
+    });
+    const [avatarPreview, setAvatarPreview] = useState(null);
+    const [loading, setLoading] = useState(false);
+    const [errorMsg, setErrorMsg] = useState("");
 
-  const [avatarPreview, setAvatarPreview] = useState(null)
+    const fullNameId = useId();
+    const emailId = useId();
+    const phoneId = useId();
+    const avatarId = useId();
 
-  const fullNameId = nanoid()
-  const userNameId = nanoid()
-  const emailId = nanoid()
-  const phoneId = nanoid()
-  const descriptionId = nanoid()
-  const avatarId = nanoid()
+    useEffect(() => {
+        return () => {
+            if (avatarPreview) URL.revokeObjectURL(avatarPreview);
+        };
+    }, [avatarPreview]);
 
-  const handleAvatarChange = (e) => {
-    const file = e.target.files[0]
-    setFormData({ ...formData, avatar: file })
-    if (file) {
-      setAvatarPreview(URL.createObjectURL(file))
-    } else {
-      setAvatarPreview(null)
-    }
-  }
+    const handleAvatarChange = (e) => {
+        setErrorMsg("");
+        const file = e.target.files?.[0];
+        if (!file) return;
 
-  const handleSubmit = async (e) => {
-    e.preventDefault()
-    const data = new FormData()
+        if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+            setErrorMsg("Avatar must be a JPG, PNG, or WEBP image.");
+            return;
+        }
+        if (file.size > 3 * 1024 * 1024) {
+            setErrorMsg("Avatar size must be 3 MB or less.");
+            return;
+        }
 
-    data.append("fullName", formData.fullName)
-    data.append("userName", formData.userName)
-    data.append("mail", formData.email)
-    data.append("phoneNum", formData.phone)
-    data.append("description", formData.description)
-    data.append("avatar", formData.avatar)
+        if (avatarPreview) URL.revokeObjectURL(avatarPreview);
+        setFormData((prev) => ({ ...prev, avatar: file }));
+        setAvatarPreview(URL.createObjectURL(file));
+    };
 
-    try {
-      const res = await axios.post(
-        `${Base_URL}/user/registration`,
-        data,
-        { withCredentials: true }
-      )
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+        if (loading) return;
 
-      alert("User Registered Successfully!")
-      dispatch(login(res.data.data.user))
-      sessionStorage.setItem("currentUser", JSON.stringify(res.data.data.user))
-      socket.connect()
-      navigate('/allcontacts')
+        const fullName = formData.fullName.trim();
+        const email = formData.email.trim();
+        const phone = formData.phone.trim().replace(/\s+/g, "");
 
-    } catch (error) {
-      console.error("Error :", error.response?.data || error)
-      alert(error.response?.data?.message || "Failed to register")
-    }
-  }
+        if (fullName.length < 2) {
+            setErrorMsg("Full name must be at least 2 characters.");
+            return;
+        }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            setErrorMsg("Please enter a valid email address.");
+            return;
+        }
+        if (!/^\d{10,15}$/.test(phone)) {
+            setErrorMsg("Phone number must be 10 to 15 digits.");
+            return;
+        }
 
-  return (
-    <div className="w-full min-h-dvh bg-[#0a0a12] flex items-center justify-center px-4 sm:px-6 lg:px-8 py-8 sm:py-10 relative overflow-hidden">
+        setLoading(true);
+        setErrorMsg("");
 
-      {/* Ambient gradient glow — fluid size, never overflows small screens */}
-      <div
-        className="absolute -top-16 left-1/2 -translate-x-1/2 rounded-full blur-3xl opacity-30 pointer-events-none bg-linear-to-br from-purple-600 via-violet-600 to-indigo-700"
-        style={{ width: 'clamp(260px, 60vw, 600px)', height: 'clamp(260px, 60vw, 600px)' }}
-      ></div>
+        const data = new FormData();
+        data.append("fullName", fullName);
+        data.append("mail", email);
+        data.append("phoneNum", phone);
+        if (formData.avatar) {
+            data.append("avatar", formData.avatar);
+        }
 
-      <div className="w-full max-w-lg relative z-10">
+        try {
+            const res = await axios.post(`${Base_URL}/user/registration`, data, {
+                withCredentials: true,
+            });
+            const user = res.data?.data?.user;
+            if (user) {
+                dispatch(login(user));
+                sessionStorage.setItem("currentUser", JSON.stringify(user));
+                connectSocket();
+                navigate("/allcontacts");
+            }
+        } catch (error) {
+            setErrorMsg(
+                error.response?.data?.message || "Failed to register account."
+            );
+        } finally {
+            setLoading(false);
+        }
+    };
 
-        {/* Brand mark */}
-        
+    return (
+        <div className="min-h-dvh bg-slate-50 flex items-center justify-center px-4 py-10">
+            <div className="w-full max-w-md">
+                <div className="flex flex-col items-center mb-6">
+                    <div className="w-12 h-12 rounded-2xl bg-violet-600 flex items-center justify-center shadow-sm mb-3">
+                        <MessageCircle className="w-6 h-6 text-white" />
+                    </div>
+                    <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
+                        MsgMe
+                    </h1>
+                </div>
 
-        {/* Card */}
-        <div className="w-full bg-[#15151f]/90 backdrop-blur-xl border border-white/10 rounded-2xl sm:rounded-3xl shadow-xl p-6 sm:p-8 lg:p-10">
+                <div className="w-full bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8">
+                    <h2 className="text-lg font-bold text-slate-900 text-center">
+                        Create your account
+                    </h2>
+                    <p className="text-sm text-slate-500 text-center mt-1 mb-6">
+                        Sign up to start messaging in real time
+                    </p>
 
-          {/* Header */}
-          <h2 className="text-lg sm:text-2xl font-bold text-white mb-1 text-center">
-            Create Account
-          </h2>
-          <p className="text-gray-400 text-sm sm:text-base text-center mb-6 sm:mb-8">
-            Register to start chatting
-          </p>
+                    {errorMsg && (
+                        <div className="mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs flex items-center gap-2">
+                            <AlertCircle className="w-4 h-4 shrink-0" />
+                            <span>{errorMsg}</span>
+                        </div>
+                    )}
 
-          <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-5">
+                    <form onSubmit={handleSubmit} className="space-y-4">
+                        {/* Avatar uploader */}
+                        <div className="flex flex-col items-center mb-2">
+                            <div className="relative">
+                                <button
+                                    type="button"
+                                    onClick={() => fileInputRef.current?.click()}
+                                    className="w-22 h-22 rounded-full overflow-hidden bg-slate-100 border-2 border-dashed border-slate-300 flex items-center justify-center hover:border-violet-500 transition-colors cursor-pointer"
+                                >
+                                    {avatarPreview ? (
+                                        <img
+                                            src={avatarPreview}
+                                            alt="Avatar preview"
+                                            className="w-full h-full object-cover"
+                                        />
+                                    ) : (
+                                        <User className="w-8 h-8 text-slate-400" />
+                                    )}
+                                </button>
 
-            {/* Avatar uploader */}
-            <div className="flex flex-col items-center mb-2">
-              <label htmlFor={avatarId} className="block text-sm font-medium text-gray-300 mb-3">
-                Profile Photo
-              </label>
+                                <button
+                                    type="button"
+                                    onClick={() => fileInputRef.current?.click()}
+                                    aria-label="Upload photo"
+                                    className="absolute bottom-0 right-0 w-8 h-8 rounded-full bg-violet-600 border-2 border-white flex items-center justify-center text-white shadow-xs hover:bg-violet-700 cursor-pointer"
+                                >
+                                    <Camera className="w-3.5 h-3.5" />
+                                </button>
 
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="
-                    w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden
-                    bg-white/5 border-2 border-dashed border-white/20
-                    flex items-center justify-center
-                    hover:border-purple-500/60 hover:bg-white/10
-                    transition-all duration-200
-                    cursor-pointer
-                  "
-                >
-                  {avatarPreview ? (
-                    <img
-                      src={avatarPreview}
-                      alt="Avatar preview"
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      className="w-8 h-8 sm:w-9 sm:h-9 text-gray-500"
-                    >
-                      <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-                      <circle cx="12" cy="7" r="4" />
-                    </svg>
-                  )}
-                </button>
+                                <input
+                                    ref={fileInputRef}
+                                    id={avatarId}
+                                    type="file"
+                                    accept="image/jpeg,image/png,image/webp"
+                                    onChange={handleAvatarChange}
+                                    className="hidden"
+                                />
+                            </div>
+                            <span className="text-xs text-slate-500 mt-2">
+                                Profile photo (optional, max 3 MB)
+                            </span>
+                        </div>
 
-                {/* Camera icon badge */}
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="
-                    absolute bottom-0 right-0
-                    w-8 h-8 sm:w-9 sm:h-9 rounded-full
-                    bg-linear-to-br from-purple-600 to-violet-600
-                    border-2 border-[#15151f]
-                    flex items-center justify-center
-                    shadow-md shadow-purple-900/50
-                    hover:opacity-90 active:scale-95
-                    transition-all duration-200
-                    cursor-pointer
-                  "
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="white"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    className="w-4 h-4 sm:w-4.5 sm:h-4.5"
-                  >
-                    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
-                    <circle cx="12" cy="13" r="4" />
-                  </svg>
-                </button>
+                        <div>
+                            <label
+                                htmlFor={fullNameId}
+                                className="block text-sm font-medium text-slate-700 mb-1.5"
+                            >
+                                Full Name
+                            </label>
+                            <input
+                                id={fullNameId}
+                                type="text"
+                                placeholder="e.g. Rahul Sharma"
+                                value={formData.fullName}
+                                onChange={(e) =>
+                                    setFormData({ ...formData, fullName: e.target.value })
+                                }
+                                disabled={loading}
+                                className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-slate-300 text-slate-900 placeholder-slate-400 text-sm focus:outline-none focus:border-violet-600 focus:ring-2 focus:ring-violet-600/15 transition-all"
+                            />
+                        </div>
 
-                <input
-                  ref={fileInputRef}
-                  id={avatarId}
-                  type="file"
-                  accept="image/*"
-                  onChange={handleAvatarChange}
-                  className="hidden"
-                />
-              </div>
+                        <div>
+                            <label
+                                htmlFor={emailId}
+                                className="block text-sm font-medium text-slate-700 mb-1.5"
+                            >
+                                Email Address
+                            </label>
+                            <input
+                                id={emailId}
+                                type="email"
+                                placeholder="you@example.com"
+                                value={formData.email}
+                                onChange={(e) =>
+                                    setFormData({ ...formData, email: e.target.value })
+                                }
+                                disabled={loading}
+                                className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-slate-300 text-slate-900 placeholder-slate-400 text-sm focus:outline-none focus:border-violet-600 focus:ring-2 focus:ring-violet-600/15 transition-all"
+                            />
+                        </div>
 
-              {formData.avatar && (
-                <p className="text-xs text-gray-500 mt-2 max-w-50 truncate">
-                  {formData.avatar.name}
+                        <div>
+                            <label
+                                htmlFor={phoneId}
+                                className="block text-sm font-medium text-slate-700 mb-1.5"
+                            >
+                                Phone Number
+                            </label>
+                            <input
+                                id={phoneId}
+                                type="tel"
+                                inputMode="tel"
+                                placeholder="10 to 15 digit number"
+                                value={formData.phone}
+                                onChange={(e) =>
+                                    setFormData({ ...formData, phone: e.target.value })
+                                }
+                                disabled={loading}
+                                className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-slate-300 text-slate-900 placeholder-slate-400 text-sm focus:outline-none focus:border-violet-600 focus:ring-2 focus:ring-violet-600/15 transition-all"
+                            />
+                        </div>
+
+                        <button
+                            type="submit"
+                            disabled={loading}
+                            className="w-full py-2.5 px-4 rounded-xl bg-violet-600 text-white font-semibold text-sm hover:bg-violet-700 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed transition-all flex items-center justify-center gap-2 cursor-pointer shadow-xs"
+                        >
+                            {loading ? (
+                                <>
+                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                    <span>Creating Account...</span>
+                                </>
+                            ) : (
+                                <span>Create Account</span>
+                            )}
+                        </button>
+                    </form>
+
+                    <div className="mt-6 pt-5 border-t border-slate-100 text-center">
+                        <p className="text-slate-500 text-sm">
+                            Already have an account?{" "}
+                            <button
+                                type="button"
+                                onClick={() => navigate("/")}
+                                className="text-violet-600 font-semibold hover:text-violet-700 hover:underline cursor-pointer"
+                            >
+                                Sign in
+                            </button>
+                        </p>
+                    </div>
+                </div>
+
+                <p className="mt-6 text-xs text-slate-400 text-center">
+                    © {new Date().getFullYear()} MsgMe • Private Real-Time Messaging
                 </p>
-              )}
             </div>
-
-            {/* Full Name */}
-            <div>
-              <label htmlFor={fullNameId} className="block text-sm font-medium text-gray-300 mb-1.5">
-                Full Name
-              </label>
-              <input
-                id={fullNameId}
-                type="text"
-                placeholder="Enter your full name"
-                value={formData.fullName}
-                onChange={(e) => setFormData({ ...formData, fullName: e.target.value })}
-                className="
-                  w-full min-w-0 px-4 py-2.5 sm:py-3
-                  text-sm sm:text-base
-                  bg-white/5 border border-white/15 rounded-full
-                  text-white placeholder-gray-500
-                  focus:outline-none focus:ring-2 focus:ring-purple-500/60 focus:border-purple-500
-                  transition-all duration-200
-                "
-              />
-            </div>
-
-
-            {/* Email */}
-            <div>
-              <label htmlFor={emailId} className="block text-sm font-medium text-gray-300 mb-1.5">
-                Email
-              </label>
-              <input
-                id={emailId}
-                type="email"
-                placeholder="Enter your email"
-                value={formData.email}
-                onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                className="
-                  w-full min-w-0 px-4 py-2.5 sm:py-3
-                  text-sm sm:text-base
-                  bg-white/5 border border-white/15 rounded-full
-                  text-white placeholder-gray-500
-                  focus:outline-none focus:ring-2 focus:ring-purple-500/60 focus:border-purple-500
-                  transition-all duration-200
-                "
-              />
-            </div>
-
-            {/* Phone */}
-            <div>
-              <label htmlFor={phoneId} className="block text-sm font-medium text-gray-300 mb-1.5">
-                Phone Number
-              </label>
-              <input
-                id={phoneId}
-                type="text"
-                inputMode="tel"
-                placeholder="Enter phone number"
-                value={formData.phone}
-                onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
-                className="
-                  w-full min-w-0 px-4 py-2.5 sm:py-3
-                  text-sm sm:text-base
-                  bg-white/5 border border-white/15 rounded-full
-                  text-white placeholder-gray-500
-                  focus:outline-none focus:ring-2 focus:ring-purple-500/60 focus:border-purple-500
-                  transition-all duration-200
-                "
-              />
-            </div>
-
-            
-
-            {/* Submit */}
-            <button
-              type="submit"
-              className="
-                w-full py-2.5 sm:py-3 lg:py-3.5 rounded-full
-                bg-linear-to-r from-purple-600 to-violet-600 text-white
-                font-semibold text-sm sm:text-base
-                hover:opacity-90 hover:shadow-lg hover:shadow-purple-900/50
-                active:scale-[0.97]
-                transition-all duration-200 ease-out
-                shadow-md shadow-purple-900/40
-                cursor-pointer
-              "
-            >
-              Register
-            </button>
-
-          </form>
-
-          {/* Footer */}
-          <div className="mt-6 text-center">
-            <p className="text-gray-500 text-sm mb-1.5">Already have an account?</p>
-            <button
-              onClick={() => navigate("/")}
-              className="text-purple-400 font-medium text-sm sm:text-base hover:text-purple-300 hover:underline transition-colors duration-200 cursor-pointer"
-            >
-              Login
-            </button>
-          </div>
-
         </div>
-
-        {/* Bottom footer */}
-        <p className="mt-5 sm:mt-6 text-xs sm:text-sm text-gray-500 text-center px-2 wrap-break-words">
-          © {new Date().getFullYear()} Msg Me • Secure Messaging Platform
-        </p>
-      </div>
-
-    </div>
-  )
+    );
 }
 
-export default Registration
+export default Registration;

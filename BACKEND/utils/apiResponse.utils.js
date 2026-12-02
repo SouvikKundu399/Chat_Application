@@ -3,7 +3,7 @@ class apiResponse{
         this.statusCode = statusCode
         this.data = data
         this.message = message
-        this.success = this.success
+        this.success = statusCode < 400
     }
 }
 export default apiResponse

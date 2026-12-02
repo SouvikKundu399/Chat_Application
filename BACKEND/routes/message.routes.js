@@ -1,40 +1,28 @@
 import router from "express";
 import {
-    // sendMsg,
+    sendMsgHandler,
     getMsg,
-    deleteMsg,
-    editMsg,
-    getChatByUser
+    deleteMsgHandler,
+    editMsgHandler,
+    getChatByUser,
 } from "../controllers/message.controller.js";
 import authentication from "../middlewares/authentication.middleware.js";
+import { chatAttachmentUpload } from "../middlewares/multer.middleware.js";
 
 const messageRouter = router.Router();
 
-messageRouter.route("/").post(
+messageRouter.route("/").post(authentication, getChatByUser);
+
+messageRouter.route("/sendMsg/:contactId").post(
     authentication,
-    getChatByUser
-)
+    chatAttachmentUpload.single("attachment"),
+    sendMsgHandler
+);
 
-// messageRouter.route("/sendMsg/:contactId").post(
-//     authentication,
-//     sendMsg
-// )
+messageRouter.route("/getMsg/:chatId").post(authentication, getMsg);
 
-messageRouter.route("/getMsg/:chatId").post(
-    authentication,
-    getMsg
-)
+messageRouter.route("/deleteMsg/:msgID").delete(authentication, deleteMsgHandler);
 
-messageRouter.route("/deleteMsg/:msgID").delete(
-    authentication,
-    deleteMsg
-)
+messageRouter.route("/editMsg/:msgID").put(authentication, editMsgHandler);
 
-messageRouter.route("/editMsg/:msgID").put(
-    authentication,
-    editMsg
-)
-
-// otpVerificationRoute
-
-export default messageRouter
+export default messageRouter;

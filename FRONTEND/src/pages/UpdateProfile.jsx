@@ -1,253 +1,284 @@
-import React, { useState, useEffect, useRef } from 'react'
-import { nanoid } from 'nanoid'
-import axios from 'axios'
-import { useNavigate } from 'react-router-dom'
-import { styles } from '../styles/UpdateProfile.styles.js'
+import React, { useState, useEffect, useRef, useId } from "react";
+import axios from "axios";
+import { useNavigate } from "react-router-dom";
+import { useDispatch } from "react-redux";
+import { Camera, User, Loader2, AlertCircle, CheckCircle2 } from "lucide-react";
+import { styles } from "../styles/UpdateProfile.styles.js";
+import { Base_URL } from "../config.js";
+import { getCurrentUser } from "../redux/auth/authSlice.js";
+
+const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 function UpdateProfile() {
-  const [detail, setDetail] = useState({})
-  const [avatarFile, setAvatarFile] = useState(null)
-  const [avatarPreview, setAvatarPreview] = useState(null)
-  const navigate = useNavigate()
-  const Base_URL = import.meta.env.VITE_BACKEND_URL
-  const fileInputRef = useRef(null)
-  const avatarId = nanoid()
+    const [detail, setDetail] = useState({});
+    const [avatarFile, setAvatarFile] = useState(null);
+    const [avatarPreview, setAvatarPreview] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [saving, setSaving] = useState(false);
+    const [errorMsg, setErrorMsg] = useState("");
+    const [successMsg, setSuccessMsg] = useState("");
 
-  useEffect(() => {
-    handleProfile()
-  }, [])
+    const navigate = useNavigate();
+    const dispatch = useDispatch();
+    const fileInputRef = useRef(null);
+    const avatarId = useId();
 
-  // Show the user's existing avatar once fetched, unless they've already picked a new local file
-  useEffect(() => {
-    if (detail.avatar && !avatarFile) {
-      setAvatarPreview(detail.avatar)
-    }
-  }, [detail.avatar])
+    useEffect(() => {
+        axios
+            .get(`${Base_URL}/user/getUser`, { withCredentials: true })
+            .then((res) => {
+                const user = res.data?.data?.user || {};
+                setDetail(user);
+                if (user.avatar) setAvatarPreview(user.avatar);
+            })
+            .catch((err) => {
+                if (err.response?.status === 401) {
+                    navigate("/");
+                    return;
+                }
+                setErrorMsg(
+                    err.response?.data?.message || "Failed to load your profile."
+                );
+            })
+            .finally(() => setLoading(false));
+    }, [navigate]);
 
-  const handleAvatarChange = (e) => {
-    const file = e.target.files[0]
-    setAvatarFile(file)
-    if (file) {
-      setAvatarPreview(URL.createObjectURL(file))
-    } else {
-      setAvatarPreview(detail.avatar || null)
-    }
-  }
+    useEffect(() => {
+        return () => {
+            if (avatarPreview && avatarPreview.startsWith("blob:")) {
+                URL.revokeObjectURL(avatarPreview);
+            }
+        };
+    }, [avatarPreview]);
 
-  const handleProfile = () => {
-    axios.get(`${Base_URL}/user/getUser`, {
-      withCredentials: true
-    })
-      .then(res => {
-        setDetail(res.data.data.user)
-      })
-      .catch(() => {
-        alert("Sorry Failed to Fetch Your Info")
-      })
-  }
+    const handleAvatarChange = (e) => {
+        setErrorMsg("");
+        const file = e.target.files?.[0];
+        if (!file) return;
 
-  const handleSubmit = async (e) => {
-    e.preventDefault()
+        if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+            setErrorMsg("Avatar must be a JPG, PNG, or WEBP image.");
+            return;
+        }
+        if (file.size > 3 * 1024 * 1024) {
+            setErrorMsg("Avatar image size must be 3 MB or less.");
+            return;
+        }
 
-    try {
-      await axios.put(
-        `${Base_URL}/user/update`,
-        {
-          fullName: detail.fullName,
-          phoneNum: detail.phoneNum,
-          mail: detail.mail
-        },
-        { withCredentials: true }
-      )
+        if (avatarPreview && avatarPreview.startsWith("blob:")) {
+            URL.revokeObjectURL(avatarPreview);
+        }
+        setAvatarFile(file);
+        setAvatarPreview(URL.createObjectURL(file));
+    };
 
-      // Update avatar separately, only if a new file was picked
-      if (avatarFile) {
-        const formData = new FormData()
-        formData.append("avatar", avatarFile)
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+        if (saving) return;
 
-        await axios.put(
-          `${Base_URL}/user/update/avatar`,
-          formData,
-          { withCredentials: true }
-        )
-      }
+        setSaving(true);
+        setErrorMsg("");
+        setSuccessMsg("");
 
-      alert("Profile Updated Successfully")
-      navigate("/allcontacts")
-    } catch {
-      alert("Sorry Failed to Update Your Info")
-    }
-  }
+        try {
+            let updatedUser = null;
 
-  return (
-    <div className={styles.page}>
+            const infoRes = await axios.put(
+                `${Base_URL}/user/update`,
+                {
+                    fullName: detail.fullName,
+                    phoneNum: detail.phoneNum,
+                    mail: detail.mail,
+                },
+                { withCredentials: true }
+            );
+            updatedUser = infoRes.data?.data?.user;
 
-      {/* Ambient gradient glow — fluid size, never overflows small screens */}
-      <div
-        className={styles.glow}
-        style={{ width: 'clamp(260px, 60vw, 600px)', height: 'clamp(260px, 60vw, 600px)' }}
-      ></div>
+            if (avatarFile) {
+                const formData = new FormData();
+                formData.append("avatar", avatarFile);
 
-      <div className={styles.wrapper}>
+                const avatarRes = await axios.put(
+                    `${Base_URL}/user/update/avatar`,
+                    formData,
+                    { withCredentials: true }
+                );
+                updatedUser = avatarRes.data?.data?.user || updatedUser;
+            }
 
-        {/* Card */}
-        <div className={styles.card}>
+            if (updatedUser) {
+                dispatch(getCurrentUser(updatedUser));
+                sessionStorage.setItem("currentUser", JSON.stringify(updatedUser));
+                setDetail(updatedUser);
+                setAvatarFile(null);
+            }
 
-          {/* Header */}
-          <div className={styles.header}>
-            <h1 className={styles.title}>
-              Update Profile
-            </h1>
-            <button
-              onClick={() => navigate("/allcontacts")}
-              className={styles.allContactsBtn}
-            >
-              All Contacts
-            </button>
-          </div>
+            setSuccessMsg("Profile updated successfully.");
+            setTimeout(() => navigate("/allcontacts"), 600);
+        } catch (err) {
+            setErrorMsg(
+                err.response?.data?.message || "Failed to update your profile."
+            );
+        } finally {
+            setSaving(false);
+        }
+    };
 
-          <form onSubmit={handleSubmit} className={styles.form}>
+    return (
+        <div className={styles.page}>
+            <div className={styles.wrapper}>
+                <div className={styles.card}>
+                    <div className={styles.header}>
+                        <h1 className={styles.title}>Profile Settings</h1>
+                        <button
+                            type="button"
+                            onClick={() => navigate("/allcontacts")}
+                            className={styles.allContactsBtn}
+                        >
+                            Back to Chats
+                        </button>
+                    </div>
 
-            {/* Avatar uploader */}
-            <div className={styles.avatarSection}>
-              <label htmlFor={avatarId} className={styles.avatarLabel}>
-                Profile Photo
-              </label>
+                    {errorMsg && (
+                        <div className="mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs flex items-center gap-2">
+                            <AlertCircle className="w-4 h-4 shrink-0" />
+                            <span>{errorMsg}</span>
+                        </div>
+                    )}
 
-              <div className={styles.avatarWrapper}>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className={styles.avatarButton}
-                >
-                  {avatarPreview ? (
-                    <img
-                      src={avatarPreview}
-                      alt="Avatar preview"
-                      className={styles.avatarImg}
-                    />
-                  ) : (
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      className={styles.avatarPlaceholderIcon}
-                    >
-                      <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-                      <circle cx="12" cy="7" r="4" />
-                    </svg>
-                  )}
-                </button>
+                    {successMsg && (
+                        <div className="mb-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs flex items-center gap-2">
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span>{successMsg}</span>
+                        </div>
+                    )}
 
-                {/* Camera icon badge */}
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className={styles.cameraBadge}
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="white"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    className={styles.cameraIcon}
-                  >
-                    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
-                    <circle cx="12" cy="13" r="4" />
-                  </svg>
-                </button>
+                    {loading ? (
+                        <div className="py-12 flex flex-col items-center gap-2 text-slate-400">
+                            <Loader2 className="w-6 h-6 animate-spin text-violet-600" />
+                            <span className="text-xs">Loading profile...</span>
+                        </div>
+                    ) : (
+                        <form onSubmit={handleSubmit} className={styles.form}>
+                            <div className={styles.avatarSection}>
+                                <div className={styles.avatarWrapper}>
+                                    <button
+                                        type="button"
+                                        onClick={() => fileInputRef.current?.click()}
+                                        className={styles.avatarButton}
+                                    >
+                                        {avatarPreview ? (
+                                            <img
+                                                src={avatarPreview}
+                                                alt="Avatar preview"
+                                                className={styles.avatarImg}
+                                            />
+                                        ) : (
+                                            <User className={styles.avatarPlaceholderIcon} />
+                                        )}
+                                    </button>
 
-                <input
-                  ref={fileInputRef}
-                  id={avatarId}
-                  type="file"
-                  accept="image/*"
-                  onChange={handleAvatarChange}
-                  className={styles.fileInput}
-                />
-              </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => fileInputRef.current?.click()}
+                                        aria-label="Change avatar"
+                                        className={styles.cameraBadge}
+                                    >
+                                        <Camera className={`${styles.cameraIcon} text-white`} />
+                                    </button>
 
-              {avatarFile && (
-                <button
-                  type="button"
-                  className={styles.removeBtn}
-                  onClick={() => {
-                    setAvatarFile(null)
-                    setAvatarPreview(detail.avatar || null)
-                  }}
-                >
-                  Remove
-                </button>
-              )}
+                                    <input
+                                        ref={fileInputRef}
+                                        id={avatarId}
+                                        type="file"
+                                        accept="image/jpeg,image/png,image/webp"
+                                        onChange={handleAvatarChange}
+                                        className={styles.fileInput}
+                                    />
+                                </div>
+
+                                <label htmlFor={avatarId} className={styles.avatarLabel}>
+                                    Click to upload new photo (max 3 MB)
+                                </label>
+
+                                {avatarFile && (
+                                    <button
+                                        type="button"
+                                        className={styles.removeBtn}
+                                        onClick={() => {
+                                            setAvatarFile(null);
+                                            setAvatarPreview(detail.avatar || null);
+                                        }}
+                                    >
+                                        Discard new photo
+                                    </button>
+                                )}
+                            </div>
+
+                            <div>
+                                <label className={styles.fieldLabel}>Full Name</label>
+                                <input
+                                    type="text"
+                                    value={detail.fullName || ""}
+                                    onChange={(e) =>
+                                        setDetail({ ...detail, fullName: e.target.value })
+                                    }
+                                    disabled={saving}
+                                    className={styles.input}
+                                />
+                            </div>
+
+                            <div>
+                                <label className={styles.fieldLabel}>Email</label>
+                                <input
+                                    type="email"
+                                    value={detail.mail || ""}
+                                    onChange={(e) =>
+                                        setDetail({ ...detail, mail: e.target.value })
+                                    }
+                                    disabled={saving}
+                                    className={styles.input}
+                                />
+                            </div>
+
+                            <div>
+                                <label className={styles.fieldLabel}>Phone Number</label>
+                                <input
+                                    type="tel"
+                                    inputMode="tel"
+                                    value={detail.phoneNum || ""}
+                                    onChange={(e) =>
+                                        setDetail({ ...detail, phoneNum: e.target.value })
+                                    }
+                                    disabled={saving}
+                                    className={styles.input}
+                                />
+                            </div>
+
+                            <button
+                                type="submit"
+                                disabled={saving}
+                                className={styles.submitBtn}
+                            >
+                                {saving ? (
+                                    <>
+                                        <Loader2 className="w-4 h-4 animate-spin" />
+                                        <span>Saving Changes...</span>
+                                    </>
+                                ) : (
+                                    <span>Save Changes</span>
+                                )}
+                            </button>
+                        </form>
+                    )}
+                </div>
+
+                <p className={styles.footer}>
+                    © {new Date().getFullYear()} MsgMe • Private Real-Time Messaging
+                </p>
             </div>
-
-            {/* Full Name */}
-            <div>
-              <label className={styles.fieldLabel}>
-                Full Name
-              </label>
-              <input
-                type="text"
-                value={detail.fullName || ""}
-                onChange={(e) => setDetail({ ...detail, fullName: e.target.value })}
-                className={styles.input}
-              />
-            </div>
-
-            {/* Email */}
-            <div>
-              <label className={styles.fieldLabel}>
-                Email
-              </label>
-              <input
-                type="text"
-                value={detail.mail || ""}
-                onChange={(e) => setDetail({ ...detail, mail: e.target.value })}
-                className={styles.input}
-              />
-            </div>
-
-            {/* Phone Number */}
-            <div>
-              <label className={styles.fieldLabel}>
-                Phone Number
-              </label>
-              <input
-                type="text"
-                inputMode="tel"
-                value={detail.phoneNum || ""}
-                onChange={(e) => setDetail({ ...detail, phoneNum: e.target.value })}
-                className={styles.input}
-              />
-            </div>
-
-            {/* Submit */}
-            <button
-              type="submit"
-              className={styles.submitBtn}
-            >
-              Save Changes
-            </button>
-
-          </form>
-
         </div>
-
-        {/* Bottom footer */}
-        <p className={styles.footer}>
-          © {new Date().getFullYear()} Msg Me • Secure Messaging Platform
-        </p>
-      </div>
-
-    </div>
-  )
+    );
 }
 
-export default UpdateProfile
+export default UpdateProfile;

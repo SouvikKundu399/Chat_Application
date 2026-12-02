@@ -1,83 +1,107 @@
-import React, { useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
-import axios from 'axios'
+import React, { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { useDispatch, useSelector } from "react-redux";
+import axios from "axios";
+import { Settings } from "lucide-react";
+import { Base_URL } from "../config";
+import { getCurrentUser } from "../redux/auth/authSlice";
+import Avatar from "./Avatar";
 
-function Profile() {
-  const navigate = useNavigate()
-  const [profileData, setProfileData] = React.useState({})
-  const [loading, setLoading] = React.useState(true)
-  const Base_URL = import.meta.env.VITE_BACKEND_URL
+function Profile({ compact = false }) {
+    const navigate = useNavigate();
+    const dispatch = useDispatch();
+    const currentUser = useSelector((state) => state.auth.currentUser);
+    const [loading, setLoading] = useState(!currentUser);
 
-  useEffect(() => {
-    axios.get(`${Base_URL}/user/getUser`, { withCredentials: true })
-      .then((response) => {
-        console.log("Profile Data: ", response.data.data)
-        setProfileData(response.data.data)
-      })
-      .catch(() => {
-        alert("Error in fetching profile data")
-      })
-      .finally(() => setLoading(false))
-  }, [])
+    useEffect(() => {
+        if (currentUser) {
+            setLoading(false);
+            return;
+        }
 
-  return (
-    <div
-      onClick={() => navigate("/UpdateProfile")}
-      className="
-        flex flex-col items-center gap-3
-        cursor-pointer
-        transition-all duration-200
-        group
-      "
-    >
-      {/* Avatar */}
-      <div
-        className="
-          w-24 h-24 rounded-full shrink-0
-          bg-linear-to-br from-purple-700 to-purple-500
-          text-white
-          flex items-center justify-center
-          text-3xl font-bold
-          overflow-hidden
-          ring-4 ring-white/5 group-hover:ring-purple-400/40
-          shadow-lg shadow-purple-900/30
-          transition-all duration-200
-        "
-      >
-        {loading ? (
-          <div className="w-full h-full animate-pulse bg-white/10" />
-        ) : profileData.user?.avatar ? (
-          <img
-            src={profileData.user.avatar}
-            alt={profileData.user?.fullName || "Avatar"}
-            className="w-full h-full object-cover"
-          />
-        ) : (
-          <span>{profileData.user?.fullName?.charAt(0)?.toUpperCase() || "?"}</span>
-        )}
-      </div>
+        axios
+            .get(`${Base_URL}/user/getUser`, { withCredentials: true })
+            .then((response) => {
+                const user = response.data?.data?.user;
+                if (user) {
+                    dispatch(getCurrentUser(user));
+                    sessionStorage.setItem("currentUser", JSON.stringify(user));
+                }
+            })
+            .catch(() => {})
+            .finally(() => setLoading(false));
+    }, [currentUser, dispatch]);
 
-      {/* Text */}
-      <div className="flex flex-col items-center">
-        {loading ? (
-          <>
-            <span className="h-4 w-28 bg-white/10 rounded animate-pulse mb-2" />
-            <span className="h-3 w-16 bg-white/5 rounded animate-pulse" />
-          </>
-        ) : (
-          <>
-            <span className="text-base font-semibold text-gray-100">
-              {profileData.user?.fullName || "Unnamed User"}
-            </span>
-            <span className="flex items-center gap-1.5 text-xs text-green-400 mt-1">
-              <span className="w-2 h-2 rounded-full bg-green-400" />
-              Online
-            </span>
-          </>
-        )}
-      </div>
-    </div>
-  )
+    if (compact) {
+        return (
+            <button
+                type="button"
+                onClick={() => navigate("/UpdateProfile")}
+                title="Edit Profile"
+                className="flex items-center gap-2.5 min-w-0 p-1.5 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer text-left"
+            >
+                {loading ? (
+                    <div className="w-9 h-9 rounded-full bg-slate-200 animate-pulse shrink-0" />
+                ) : (
+                    <Avatar
+                        src={currentUser?.avatar}
+                        name={currentUser?.fullName || "Me"}
+                        size="sm"
+                        isOnline={true}
+                        showStatus={true}
+                    />
+                )}
+                <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-900 truncate">
+                        {loading ? "Loading..." : currentUser?.fullName || "My Profile"}
+                    </p>
+                    <p className="text-[11px] text-emerald-600 font-medium leading-tight">
+                        Online
+                    </p>
+                </div>
+            </button>
+        );
+    }
+
+    return (
+        <button
+            type="button"
+            onClick={() => navigate("/UpdateProfile")}
+            className="w-full flex items-center gap-3 p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 hover:bg-slate-100/80 transition-colors cursor-pointer text-left group"
+        >
+            {loading ? (
+                <div className="w-11 h-11 rounded-full bg-slate-200 animate-pulse shrink-0" />
+            ) : (
+                <Avatar
+                    src={currentUser?.avatar}
+                    name={currentUser?.fullName || "Me"}
+                    size="md"
+                    isOnline={true}
+                    showStatus={true}
+                />
+            )}
+
+            <div className="flex-1 min-w-0">
+                {loading ? (
+                    <>
+                        <div className="h-3.5 w-24 bg-slate-200 rounded animate-pulse mb-1.5" />
+                        <div className="h-2.5 w-14 bg-slate-200 rounded animate-pulse" />
+                    </>
+                ) : (
+                    <>
+                        <p className="text-sm font-semibold text-slate-900 truncate">
+                            {currentUser?.fullName || "Unnamed User"}
+                        </p>
+                        <p className="text-xs text-slate-500 truncate">
+                            {currentUser?.phoneNum || "View profile"}
+                        </p>
+                    </>
+                )}
+            </div>
+
+            <Settings className="w-4 h-4 text-slate-400 group-hover:text-violet-600 transition-colors shrink-0" />
+        </button>
+    );
 }
 
-export default Profile
+export default Profile;

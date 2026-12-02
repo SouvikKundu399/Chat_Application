@@ -1,65 +1,69 @@
 import User from "../models/user.model.js";
 import jwt from "jsonwebtoken";
 
+const parseCookies = (cookieHeader = "") => {
+    const cookies = {};
+    cookieHeader.split(";").forEach((cookie) => {
+        const trimmed = cookie.trim();
+        if (!trimmed) return;
+        const eqIdx = trimmed.indexOf("=");
+        if (eqIdx === -1) return;
+        const key = trimmed.slice(0, eqIdx).trim();
+        const rawVal = trimmed.slice(eqIdx + 1).trim();
+        try {
+            cookies[key] = decodeURIComponent(rawVal);
+        } catch {
+            cookies[key] = rawVal;
+        }
+    });
+    return cookies;
+};
+
 const socketAuth = async (socket, next) => {
     try {
-        console.log("========== SOCKET AUTH ==========");
-
-        // Handshake headers
-        console.log("Headers:", socket.handshake.headers);
-
-        // Cookie header
-        const cookieHeader = socket.handshake.headers.cookie;
-        console.log("Cookie Header:", cookieHeader);
-
-        if (!cookieHeader) {
-            return next(new Error("No cookie received"));
-        }
-
-        // Parse cookies
-        const cookies = {};
-
-        cookieHeader.split(";").forEach(cookie => {
-            const [key, ...value] = cookie.trim().split("=");
-            cookies[key] = value.join("=");
-        });
-
-        console.log("Parsed Cookies:", cookies);
-
-        // JWT token
-        const token = cookies.currentUserId;
-        console.log("Token:", token);
+        const cookieHeader = socket.handshake.headers?.cookie;
+        const cookies = cookieHeader ? parseCookies(cookieHeader) : {};
+        const token =
+            cookies.currentUserId ||
+            socket.handshake.auth?.token ||
+            null;
 
         if (!token) {
-            return next(new Error("currentUserId cookie not found"));
+            return next(new Error("Authentication required"));
         }
 
-        // Verify JWT
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        console.log("Decoded Token:", decoded);
+        if (!decoded?.id || !decoded?.jti) {
+            return next(new Error("Invalid session token"));
+        }
 
-        // Find user
-        const user = await User.findById(decoded.id)
-            .select("-password -__v -createdAt -updatedAt");
-
-        console.log("User:", user);
+        const user = await User.findById(decoded.id).select(
+            "-__v -createdAt -updatedAt +activeSessions"
+        );
 
         if (!user) {
             return next(new Error("User not found"));
         }
 
-        // Attach user
-        socket.user = user;
+        const now = Date.now();
+        const validSession = (user.activeSessions || []).find(
+            (session) =>
+                session.jti === decoded.jti &&
+                new Date(session.expiresAt).getTime() > now
+        );
 
-        console.log("Socket authenticated:", socket.user.fullName);
+        if (!validSession) {
+            return next(new Error("Session invalidated"));
+        }
 
+        const sanitizedUser = user.toObject();
+        delete sanitizedUser.activeSessions;
+
+        socket.user = sanitizedUser;
+        socket.tokenJti = decoded.jti;
         next();
-
-    } catch (err) {
-        console.error("Socket Authentication Error:");
-        console.error(err);
-
-        next(err);
+    } catch {
+        next(new Error("Unauthorized socket connection"));
     }
 };
 

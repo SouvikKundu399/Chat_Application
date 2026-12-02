@@ -1,152 +1,189 @@
+import crypto from "crypto";
 import bcrypt from "bcrypt";
 import { Resend } from "resend";
 import apiError from "../utils/apiError.utils.js";
+import apiResponse from "../utils/apiResponse.utils.js";
 import User from "../models/user.model.js";
 import asyncHandeler from "../utils/asynHandler.utils.js";
 
+const OTP_TTL_MS = 5 * 60 * 1000;
+const RESEND_COOLDOWN_MS = 60 * 1000;
+const MAX_VERIFY_ATTEMPTS = 5;
 
-// Using a Map to store OTPs temporarily
+// In-memory OTP store for single-instance deployment:
+// Map<normalizedPhone, { otpHash, expiresAt, createdAt, attempts }>
 const otpStore = new Map();
 
-const generateOTP = async (phoneNum) => {
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const hashedOTP = await bcrypt.hash(otp, 10);
+const pruneExpiredOtps = () => {
+    const now = Date.now();
+    for (const [key, entry] of otpStore.entries()) {
+        if (now > entry.expiresAt) {
+            otpStore.delete(key);
+        }
+    }
+};
 
-    otpStore.set(phoneNum, {
-        otp: hashedOTP,
-        expiresAt: Date.now() + 5 * 60 * 1000 // 5 Minutes
+const cleanupTimer = setInterval(pruneExpiredOtps, 5 * 60 * 1000);
+if (cleanupTimer.unref) cleanupTimer.unref();
+
+const normalizePhone = (raw) => {
+    const cleaned = String(raw ?? "").trim().replace(/\s+/g, "");
+    if (!/^\d{10,15}$/.test(cleaned)) {
+        return null;
+    }
+    return cleaned;
+};
+
+const generateOTP = async (normalizedPhone) => {
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = await bcrypt.hash(otp, 10);
+    const now = Date.now();
+
+    otpStore.set(normalizedPhone, {
+        otpHash,
+        createdAt: now,
+        expiresAt: now + OTP_TTL_MS,
+        attempts: 0,
     });
 
-    console.log(`OTP for ${phoneNum}: ${otp}`);
     return otp;
 };
 
-//  Send OTP Email
+// Send OTP Email
 const sendOTP = asyncHandeler(async (req, res) => {
-    const { phoneNum } = req.body;
-    if (!phoneNum) {
-        throw new apiError(400, "Phone number is required");
+    const normalizedPhone = normalizePhone(req.body?.phoneNum);
+    if (!normalizedPhone) {
+        throw new apiError(400, "A valid 10 to 15 digit phone number is required");
     }
 
-    const getmail = await User.findOne({ phoneNum });
-    if (!getmail) {
-        throw new apiError(404, "User with this phone number does not exist. Sign up first");
+    const existing = otpStore.get(normalizedPhone);
+    if (existing && Date.now() < existing.expiresAt) {
+        const elapsed = Date.now() - existing.createdAt;
+        if (elapsed < RESEND_COOLDOWN_MS) {
+            const waitSec = Math.ceil((RESEND_COOLDOWN_MS - elapsed) / 1000);
+            throw new apiError(429, `Please wait ${waitSec}s before requesting another OTP.`);
+        }
     }
-    const mail = getmail?.mail;
 
+    const user = await User.findOne({ phoneNum: Number(normalizedPhone) }).select("mail");
+    if (!user) {
+        throw new apiError(404, "No account found with this phone number. Please register first.");
+    }
+
+    const mail = user.mail;
     if (!mail) {
         throw new apiError(404, "Email not found for the provided phone number");
     }
-    const otp = await generateOTP(phoneNum);
+
+    const otp = await generateOTP(normalizedPhone);
 
     try {
         const resend = new Resend(process.env.RESEND_API_KEY);
-        const { data, error } = await resend.emails.send({
+        const { error } = await resend.emails.send({
             from: process.env.EMAIL_FROM,
             to: mail,
-            subject: "Verify Your Email - OTP Code",
+            subject: "MsgMe — Your Verification Code",
             html: `
-        <div style="font-family: Arial, Helvetica, sans-serif; background:#f4f4f4; padding:40px 20px;">
-            <div style="max-width:600px; margin:auto; background:#ffffff; border-radius:10px; overflow:hidden; box-shadow:0 4px 10px rgba(0,0,0,0.1);">
-
+        <div style="font-family: Arial, Helvetica, sans-serif; background:#f8fafc; padding:40px 20px;">
+            <div style="max-width:560px; margin:auto; background:#ffffff; border-radius:12px; overflow:hidden; border:1px solid #e2e8f0;">
                 <div style="background:#2563eb; color:#ffffff; padding:20px; text-align:center;">
-                    <h2 style="margin:0;">MsgMe</h2>
+                    <h2 style="margin:0; font-size:22px;">MsgMe</h2>
                 </div>
-
-                <div style="padding:30px;">
-                    <h2 style="color:#333;">Email Verification</h2>
-
-                    <p style="color:#555; line-height:1.6;">
-                        Hello,
+                <div style="padding:32px;">
+                    <h2 style="color:#0f172a; margin-top:0;">Login Verification</h2>
+                    <p style="color:#475569; line-height:1.6;">
+                        Use the one-time verification code below to log in to your <strong>MsgMe</strong> account.
                     </p>
-
-                    <p style="color:#555; line-height:1.6;">
-                        Thank you for using <strong>MsgMe</strong>.
-                        Use the verification code below to complete your email verification.
-                    </p>
-
-                    <div style="text-align:center; margin:30px 0;">
+                    <div style="text-align:center; margin:28px 0;">
                         <div style="
                             display:inline-block;
-                            padding:15px 35px;
-                            background:#2563eb;
-                            color:#ffffff;
-                            font-size:32px;
+                            padding:14px 32px;
+                            background:#eff6ff;
+                            border:1px solid #bfdbfe;
+                            color:#1d4ed8;
+                            font-size:30px;
                             font-weight:bold;
-                            border-radius:8px;
+                            border-radius:10px;
                             letter-spacing:8px;
                         ">
                             ${otp}
                         </div>
                     </div>
-
-                    <p style="color:#555; line-height:1.6;">
-                        This OTP is valid for <strong>5 minutes</strong>.
+                    <p style="color:#475569; line-height:1.6;">
+                        This code expires in <strong>5 minutes</strong> and can only be used once.
                     </p>
-
-                    <p style="color:#d32f2f; font-weight:bold;">
+                    <p style="color:#dc2626; font-weight:600; font-size:14px;">
                         Never share this code with anyone.
                     </p>
-
-                    <hr style="border:none; border-top:1px solid #eee; margin:30px 0;">
-
-                    <p style="font-size:13px; color:#777;">
-                        If you didn't request this verification, you can safely ignore this email.
+                    <hr style="border:none; border-top:1px solid #e2e8f0; margin:24px 0;">
+                    <p style="font-size:12px; color:#64748b; margin-bottom:0;">
+                        If you didn't request this login code, you can safely ignore this email.
                     </p>
                 </div>
-
-                <div style="background:#f8f8f8; padding:15px; text-align:center; font-size:12px; color:#777;">
+                <div style="background:#f8fafc; padding:14px; text-align:center; font-size:12px; color:#64748b;">
                     © ${new Date().getFullYear()} MsgMe. All rights reserved.
                 </div>
-
             </div>
         </div>
         `,
         });
 
         if (error) {
-            console.error("Resend Error:", error);
-            throw new apiError(500, "Failed to send email");
+            otpStore.delete(normalizedPhone);
+            throw new apiError(500, "Failed to send OTP email");
         }
 
-        console.log(`Email successfully sent to ${mail}, id: ${data?.id}`);
-        res.status(200).json({ message: "OTP sent to your email" });
-
+        return res.status(200).json(
+            new apiResponse(200, { cooldownSeconds: RESEND_COOLDOWN_MS / 1000 }, "OTP sent to your registered email")
+        );
     } catch (error) {
-        console.error("Email sending error:", error.message);
-        throw new apiError(500, "Failed to send email");
+        otpStore.delete(normalizedPhone);
+        if (error instanceof apiError) throw error;
+        throw new apiError(500, "Failed to send OTP email");
     }
 });
 
-//  Verify OTP
+// Verify OTP
 const verifyOTP = asyncHandeler(async (req, res, next) => {
-    const { phoneNum, otp } = req.body;
+    const normalizedPhone = normalizePhone(req.body?.phoneNum);
+    const otpStr = String(req.body?.otp ?? "").trim();
 
-    if (!phoneNum || !otp) {
-        throw new apiError(400, "phoneNum and OTP are required for verification");
+    if (!normalizedPhone || !/^\d{6}$/.test(otpStr)) {
+        throw new apiError(400, "Valid phone number and 6-digit OTP are required");
     }
 
-    const data = otpStore.get(phoneNum);
-
-    if (!data) {
-        throw new apiError(400, "No OTP found for this phone number or OTP already used");
+    const record = otpStore.get(normalizedPhone);
+    if (!record) {
+        throw new apiError(400, "No active OTP found or OTP has already been used");
     }
 
-    // Check expiration
-    if (Date.now() > data.expiresAt) {
-        otpStore.delete(phoneNum);
-        throw new apiError(400, "OTP has expired");
+    if (Date.now() > record.expiresAt) {
+        otpStore.delete(normalizedPhone);
+        throw new apiError(400, "OTP has expired. Please request a new one.");
     }
 
-    // Compare hashed OTP
-    const isValid = await bcrypt.compare(otp, data.otp);
+    if (record.attempts >= MAX_VERIFY_ATTEMPTS) {
+        otpStore.delete(normalizedPhone);
+        throw new apiError(429, "Maximum OTP verification attempts exceeded. Please request a new OTP.");
+    }
+
+    const isValid = await bcrypt.compare(otpStr, record.otpHash);
     if (!isValid) {
-        throw new apiError(400, "Invalid OTP");
+        record.attempts += 1;
+        const remaining = MAX_VERIFY_ATTEMPTS - record.attempts;
+
+        if (remaining <= 0) {
+            otpStore.delete(normalizedPhone);
+            throw new apiError(429, "Maximum OTP verification attempts exceeded. Please request a new OTP.");
+        }
+
+        otpStore.set(normalizedPhone, record);
+        throw new apiError(400, `Invalid OTP. ${remaining} attempt(s) remaining.`);
     }
 
-    // Success - Remove OTP from store
-    otpStore.delete(phoneNum);
-    console.log(`OTP for ${phoneNum} verified successfully`);
+    // One-time usage: delete immediately upon verification
+    otpStore.delete(normalizedPhone);
+    req.verifiedPhoneNum = Number(normalizedPhone);
     next();
 });
 

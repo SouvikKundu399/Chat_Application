@@ -31,6 +31,16 @@ const userSchema = new Schema({
         type: Date,
         default: Date.now,
     },
+    activeSessions: {
+        type: [
+            {
+                jti: { type: String, required: true },
+                expiresAt: { type: Date, required: true },
+            },
+        ],
+        default: [],
+        select: false,
+    },
 
 }, {
     timestamps: true
